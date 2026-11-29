@@ -21,10 +21,14 @@ classifiers = [
     "Topic :: Security",
     "Typing :: Typed",
 ]
-# Runtime dependencies are added in the milestone that needs them (see README roadmap):
-# M1 detection (phonenumbers, gliner), M3 proxy (fastapi, uvicorn, httpx).
+# Runtime dependencies are added in the slice that needs them (06 build plan). The proxy stack is not an extra:
+# the proxy is what `nona-proxy` is for. The NER model is the `ner` extra below.
 dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.27",
     "phonenumbers>=8.13",
+    "pydantic>=2.7",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +52,7 @@ dev = [
     "pyright>=1.1.380",
     "pytest>=8.3",
     "pytest-cov>=5.0",
+    "respx>=0.21",
     "ruff>=0.6",
 ]
 
@@ -110,6 +115,10 @@ strict = ["src/nona/core"]  # NFR-10: strict typing on the core library
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]  # `model` tests: see tests/conftest.py
 xfail_strict = true
+filterwarnings = [
+    # starlette 1.x's TestClient wants `httpx2`; the proxy itself uses httpx (03 §7). Only this warning is muted.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
 markers = [
     "e2e: end-to-end tests that need a running upstream (Ollama)",
     "model: tests that load the real NER model (`nona models pull` first); run with `-m model`",

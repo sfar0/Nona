@@ -42,16 +42,22 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[...], stream=True)
 | Field | Anonymized? | Note |
 |---|---|---|
 | `messages[].content` (string) | ✅ | All roles, including `system` and earlier `assistant` turns (ADR-0002) |
-| `messages[].content[]` parts of type `text` | ✅ | `image_url` parts → rejected with `422` by default (policy `on_image: reject \| passthrough`) |
-| `messages[].tool_calls[].function.arguments` | ✅ | Parsed as JSON, and only **string values** are scanned |
+| `messages[].content[]` parts of type `text` | ✅ | `image_url` parts → rejected with `422` by default (policy `on_image: reject \| passthrough`, images only). `input_audio` and `file` parts → always `422`, their data can't be scanned. Any other part type → `400` |
+| `messages[].tool_calls[].function.arguments` | ✅ | Parsed as JSON: **keys, string values and numbers of 6+ digits** are scanned; a masked number becomes a quoted placeholder, so the JSON stays valid (restored, it comes back as a string). Arguments that don't parse, repeat a key or hold NaN/Infinity are scanned whole, as one text, escapes decoded |
+| `messages[].tool_calls[].custom.input` | ✅ | Free text of a custom tool call |
 | `messages[role=tool].content` | ✅ | Tool results often contain the most PII |
-| `messages[].name`, `user` | ✅ | `user` is often an email |
+| `messages[].name`, `user` | ✅ | `user` is often an email. On `role: function` messages, `name` is the function's and isn't scanned |
+| `safety_identifier`, `prompt_cache_key`, `metadata` values, `web_search_options.user_location.approximate` values | ✅ | Usually an email, a user id or a city |
+| `messages[].refusal` and `refusal` content parts | ✅ | Earlier assistant turns; a refusal can quote the prompt |
+| `prediction.content` | ✅ | Predicted Outputs carry the user's document. Only text parts are accepted there |
 | `tools[].function.description` | ❌ | Written by the developer, not user data |
 | `model`, `temperature`, … | ❌ | — |
+| A field above with an unknown shape | — | Rejected with `400 nona_invalid_request`, never skipped: skipping it would forward its text unscanned |
 
 ### What gets restored in a response
 
-`choices[].message.content`, `choices[].message.tool_calls[].function.arguments`, and the equivalent
+`choices[].message.content`, `choices[].message.refusal`, `choices[].message.tool_calls[]` (`function.arguments`,
+`custom.input`), `choices[].message.function_call.arguments`, and the equivalent
 `delta` fields in streaming chunks. Usage, ids and finish reasons pass through untouched.
 
 ### Optional request headers
@@ -74,7 +80,10 @@ Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`) so 
 |---|---|---|
 | 503 | `nona_detector_unavailable` | Detector crashed or failed at runtime → **fail closed**, nothing forwarded. A model that is missing or fails to load never gets this far: it loads before the port opens, and `nona serve` exits; under `detection.ner: disabled` the model is never a reason for it, but a crashing recognizer still is |
 | 504 | `nona_detector_timeout` | Detection exceeded `detector_timeout_ms` |
-| 422 | `nona_unsupported_content` | Image or file content under the `reject` policy |
+| 422 | `nona_unsupported_content` | Image content under `on_image: reject`; audio or file content always |
+| 400 | `nona_invalid_request` | The body isn't a valid chat request. The message lists the wrong fields by path and never quotes the request |
+| 502 | `nona_upstream_unavailable` | The upstream can't be reached |
+| 504 | `nona_upstream_timeout` | The upstream didn't answer within `upstream.timeout_s` |
 | 4xx/5xx | upstream code | Upstream errors are relayed **after** restoration (they can echo the prompt) |
 
 ---
