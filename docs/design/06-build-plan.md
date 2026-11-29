@@ -102,15 +102,18 @@ S1 benchmark ─► S2 structured PII ─► S3 linking ─► S4 GLiNER + froze
   - a shared httpx client
   - `/v1/models` passthrough and `/healthz` readiness
   - fail-closed 503 (ADR-0003), and errors in the OpenAI shape
-  - the inspection API
-  - `nona serve` and config loading from `nona.yaml`
+  - the inspection API (`/v1/nona/anonymize`; `/v1/nona/restore` waits for stateful sessions, 02 §2)
+  - `nona serve` and config loading from `nona.yaml`, with `detection.ner: required | disabled` validated (empty or
+    unknown values rejected), an exit at startup when the model is missing or fails to load, the startup warning
+    under `disabled`, and `"ner"` in the `/healthz` body (#109)
 - Telemetry from the first commit (ADR-0005):
   - hand-written OTel spans per stage
   - a Prometheus `/metrics` endpoint
   - structlog with a field allowlist
   - the FR-19 leak test over logs, spans and metric labels
 - Contract tests with respx, plus an `openai`-SDK test against a mock upstream.
-- The benchmark now measures **on the wire**: the `nona` system goes through the proxy to a capturing mock upstream (FR-21).
+- The benchmark now measures **on the wire**: the `nona` system goes through the proxy to a capturing mock upstream (FR-21). It starts the proxy with
+  `detection.ner: disabled`, and `nona-ner` with `required`, so `nona` still runs without the `ner` extra (#109).
 
 ### S6: Streaming (~14 h)
 **Goal:** FR-11. Placeholders split across chunks are restored correctly.
@@ -153,7 +156,7 @@ S1 benchmark ─► S2 structured PII ─► S3 linking ─► S4 GLiNER + froze
   and spans (the FR-19 test); and no message is ever posted without an approval click (tested).
 
 ### After v0.1, in the order the benchmark suggests
-Stateful sessions with Redis (ADR-0006), tool calls (FR-13), ONNX int8, realistic surrogates (ADR-0001 option C), a
+Stateful sessions with Redis (ADR-0006) and `/v1/nona/restore` on top of them (02 §2), tool calls (FR-13), ONNX int8, realistic surrogates (ADR-0001 option C), a
 Helm chart, a TypeScript client, an MCP server, and fine-tuning GLiNER on Darija and Arabizi. Each one starts only when
 a number or a user need justifies it.
 

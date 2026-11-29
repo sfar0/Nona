@@ -34,7 +34,7 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[...], stream=True)
 |---|---|---|
 | `POST` | `/v1/chat/completions` | Anonymize → forward → restore. Supports `stream`, `tools`, `tool_choice`, `response_format` |
 | `GET` | `/v1/models` | Pure passthrough |
-| `GET` | `/healthz` | `200` once the NER model is loaded (readiness) |
+| `GET` | `/healthz` | `200` when the detector is ready (readiness). The model loads before the port opens, so a server that answers has it, or runs without it by config. The body says which: `{"status": "ready", "ner": true}`, or `"ner": false` under `detection.ner: disabled`. A detector error while serving fails that request (below), not readiness |
 | `GET` | `/metrics` | Prometheus metrics, PII-free (optional) |
 
 ### What gets anonymized in a request
@@ -72,7 +72,7 @@ Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`) so 
 
 | HTTP | `code` | When |
 |---|---|---|
-| 503 | `nona_detector_unavailable` | Model not loaded or detector crashed → **fail closed**, nothing forwarded |
+| 503 | `nona_detector_unavailable` | Detector crashed or failed at runtime → **fail closed**, nothing forwarded. A model that is missing or fails to load never gets this far: it loads before the port opens, and `nona serve` exits; under `detection.ner: disabled` the model is never a reason for it, but a crashing recognizer still is |
 | 504 | `nona_detector_timeout` | Detection exceeded `detector_timeout_ms` |
 | 422 | `nona_unsupported_content` | Image or file content under the `reject` policy |
 | 4xx/5xx | upstream code | Upstream errors are relayed **after** restoration (they can echo the prompt) |
@@ -104,8 +104,21 @@ Each entity also carries `"owner"`: the placeholder of the person an email belon
 This endpoint returns original values. That is acceptable because it binds to localhost only, and it can be
 disabled (`inspection_api: false`).
 
-### `POST /v1/nona/restore`
-`{ "text": "...PERSON_1...", "mapping_token": "..." }` → `{ "text": "...Sami Trabelsi..." }`. For library-less clients.
+### `POST /v1/nona/restore` (v0.2, with stateful sessions)
+`{ "text": "...PERSON_1..." }` with an `X-Nona-Session` header → `{ "text": "...Sami Trabelsi..." }`. For clients that
+don't use the Python library.
+
+It waits for stateful mode (ADR-0006) because in stateless mode (ADR-0002) Nona keeps no mapping after a request, so
+there is nothing for a restore call to read. The alternative, a `mapping_token` carrying the values encrypted to the
+client, was dropped: it hands the client a second copy of every value to store and protect, while the client already has
+them. So v0.1 has **no restore for clients outside Python**: the proxy restores its own responses, and Python callers
+keep the `Mapping` from `Nona.anonymize` and pass it to `Nona.restore` (§3). The `entities` that `/v1/nona/anonymize`
+returns are for inspection only: they list each mention as written, so one placeholder can carry several values, and
+they are not a mapping to restore from.
+
+Like `/v1/nona/anonymize`, it returns original values, so it binds to localhost only and `inspection_api: false`
+turns it off too. The session id is the only credential `/v1/nona/restore` asks for, so it is a bearer secret: random, ≥ 128 bits, never
+logged (ADR-0006).
 
 ---
 
@@ -114,7 +127,7 @@ disabled (`inspection_api: false`).
 ```python
 from nona import Nona
 
-nona = Nona.from_config("nona.yaml")          # loads the models once
+nona = Nona.from_config("nona.yaml")          # loads the models once; fails without the model unless `detection.ner: disabled`
 
 result = nona.anonymize("Appelle Ahmed Ben Salem au +216 22 123 456")
 result.text          # "Appelle PERSON_1 au PHONE_1"
@@ -159,13 +172,18 @@ class Recognizer(Protocol):
 
 ```
 nona serve   [--config nona.yaml] [--port 8787] [--upstream https://api.openai.com/v1]
-nona scan    <file|->  [--format text|json|html]        # anonymize a file, print a diff
+nona scan    <file|->  [--config nona.yaml] [--format text|json|html]   # anonymize a file, print a diff
 nona bench   [--systems nona,presidio,llmguard] [--split dev] [--out results/]
 nona bench   --split test --published ...               # the frozen split: only for the published run
 nona models  pull   [--dir ~/.cache/nona/models]        # explicit, pinned, hash-checked download (NFR-3)
 ```
 
 ## 5. Configuration (`nona.yaml`)
+
+`nona serve`, `nona scan` and `Nona.from_config` read only the file given with `--config` (or as the argument), and
+use the defaults below when none is given. A file in the working directory is never picked up on its own, so a stray
+`nona.yaml` can't turn the model off or change the upstream. A named file that doesn't exist is an error. The path of
+the file loaded is logged at startup.
 
 ```yaml
 upstream:
@@ -177,6 +195,13 @@ server:
   inspection_api: true
 detection:
   languages: [fr, en, ar, aeb]            # aeb = Tunisian Arabic (ISO 639-3)
+  ner: required                           # required (also when the key is left out) | disabled. Required: if the `ner`
+                                          # extra or the pulled weights are missing, or loading fails, `nona serve`,
+                                          # `nona scan` and `Nona.from_config` fail, whatever on_detector_error says
+                                          # (ADR-0003). disabled = run without the model, on purpose: a warning at
+                                          # startup, `"ner": false` in /healthz. Any other value, including an empty
+                                          # one, is a config error. Dev leak rate: 30.5% without the model, 4.1% with it
+                                          # (06 §6)
   ner_model: urchade/gliner_multi-v2.1    # revision and file hashes pinned in nona.models (ADR-0008)
   ner_threshold: 0.5                      # ADR-0008: 0.4 finds 2 more names but doubles touched distractors
   detector_timeout_ms: 2000
