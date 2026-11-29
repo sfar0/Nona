@@ -40,7 +40,11 @@ NFR-3 says Nona sends nothing anywhere except to the configured upstream.
      internal_error | cancelled`, and route one of Nona's routes or `other` (a path can carry anything a client
      sent). `upstream_error` is the upstream's own failure (transport, 5xx, 429); another 4xx from it (a bad key)
      is `client_error`, and a crash in Nona is `internal_error` even while relaying an upstream error. The
-     `nona.request` span gets the ERROR status for `fail_closed`, `upstream_error` and `internal_error`
+     `nona.request` span gets the ERROR status for `fail_closed`, `upstream_error` and `internal_error`; a
+     `cancelled` request leaves it unset. `cancelled` means stopped, not failed: the client went away or the
+     server stopped (any `BaseException` that isn't an `Exception`: a cancellation, Ctrl+C, `SystemExit`). A
+     task group that ends with a real error among its cancellations is `internal_error`. A stage under its own
+     deadline sets ERROR itself: the deadline's cancellation looks like a stop
    - `nona_entities_total{type, source}`, masked mentions, with source the detector's family: `regex | checksum |
      context | phonenumbers | ner | gazetteer | propagated | look_ahead | denylist | piece | other`
    - `nona_stage_duration_seconds{stage}` (summed over a request's messages) and `nona_overhead_seconds` (histograms)

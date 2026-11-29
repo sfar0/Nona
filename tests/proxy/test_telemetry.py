@@ -288,10 +288,11 @@ def test_sample_ratio_checked() -> None:
         ProxySettings(sample_ratio=1.5)
 
 
+@pytest.mark.parametrize("status", [400, 503])  # 503: the upstream's own failure, the case the order decides
 def test_crash_after_an_upstream_error_is_nonas(
-    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
-    upstream.post("/chat/completions").respond(400, json={"error": {"message": "PERSON_1 is wrong"}})
+    upstream.post("/chat/completions").respond(status, json={"error": {"message": "PERSON_1 is wrong"}})
 
     def broken(*_args: object) -> object:
         raise RuntimeError
@@ -300,6 +301,10 @@ def test_crash_after_an_upstream_error_is_nonas(
     o = Observed()
     assert o.client.post("/v1/chat/completions", json=ask(o.client, TEXT)).status_code == 500
     assert 'nona_requests_total{outcome="internal_error",route="/v1/chat/completions"} 1.0' in o.scrape()
+    line = next(line for line in o.lines() if line.get("route") == "/v1/chat/completions")
+    assert (line["outcome"], line["error_type"]) == ("internal_error", "RuntimeError")
+    root = next(s for s in o.finished() if s.name == "nona.request")
+    assert root.status.status_code is StatusCode.ERROR
 
 
 @pytest.mark.parametrize(
@@ -346,14 +351,35 @@ def test_finished_observer_records_nothing() -> None:
     assert telemetry.metrics.cache.labels("hit")._value.get() == 0  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def test_cancelled_request_is_counted_and_logged() -> None:
-    """Cancelled from outside (client gone, shutdown): the middleware itself is cancelled mid-request."""
+class Stop(BaseException):
+    """Not an `Exception`, like `SystemExit` or `KeyboardInterrupt`: the server stopping."""
+
+
+def _group_with_a_failure() -> BaseException:
+    return BaseExceptionGroup("task group", [RuntimeError(), asyncio.CancelledError()])
+
+
+@pytest.mark.parametrize(
+    ("error", "result", "status_code"),
+    [
+        (asyncio.CancelledError(), "cancelled", StatusCode.UNSET),
+        (Stop(), "cancelled", StatusCode.UNSET),
+        (BaseExceptionGroup("task group", [asyncio.CancelledError()]), "cancelled", StatusCode.UNSET),
+        (_group_with_a_failure(), "internal_error", StatusCode.ERROR),
+    ],
+)
+def test_stopped_request_is_counted_and_logged(
+    error: BaseException, result: str, status_code: StatusCode
+) -> None:
+    """Stopped from outside (client gone, Ctrl+C, shutdown): the middleware itself is interrupted
+    mid-request. Counted and logged as cancelled, not as a failure; a group with a real error in it is
+    Nona's failure."""
     o = Observed()
     app = o.client.app
     dispatch = next(m.kwargs["dispatch"] for m in app.user_middleware)  # type: ignore[attr-defined]
 
     async def call_next(_request: Request) -> Response:
-        raise asyncio.CancelledError
+        raise error
 
     scope = {
         "type": "http",
@@ -363,8 +389,56 @@ def test_cancelled_request_is_counted_and_logged() -> None:
         "query_string": b"",
         "app": app,
     }
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(type(error)):
         asyncio.run(dispatch(Request(scope), call_next))
-    assert 'nona_requests_total{outcome="cancelled",route="/healthz"} 1.0' in o.scrape()
-    line = next(line for line in o.lines() if line["outcome"] == "cancelled")
+    assert f'nona_requests_total{{outcome="{result}",route="/healthz"}} 1.0' in o.scrape()
+    line = next(line for line in o.lines() if line["outcome"] == result)
     assert "status" not in line
+    assert line.get("error_type") == ("RuntimeError" if result == "internal_error" else None)
+    root = next(s for s in o.finished() if s.name == "nona.request")
+    assert root.status.status_code is status_code  # a client hanging up isn't a failure (ADR-0005)
+    assert root.attributes is not None
+    assert root.attributes["nona.outcome"] == result
+
+
+def test_failed_group_logs_what_failed() -> None:
+    """A group of plain errors gets the clean 500, logged under the failing member's class name."""
+    o = Observed()
+    app = o.client.app
+    dispatch = next(m.kwargs["dispatch"] for m in app.user_middleware)  # type: ignore[attr-defined]
+
+    async def call_next(_request: Request) -> Response:
+        raise ExceptionGroup("task group", [RuntimeError(), RuntimeError()])
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/healthz",
+        "headers": [],
+        "query_string": b"",
+        "app": app,
+    }
+    assert asyncio.run(dispatch(Request(scope), call_next)).status_code == 500
+    line = next(line for line in o.lines() if line["outcome"] == "internal_error")
+    assert line["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize(
+    ("error", "status_code"),
+    [
+        (asyncio.CancelledError(), StatusCode.UNSET),
+        (Stop(), StatusCode.UNSET),
+        (KeyError(), StatusCode.ERROR),
+        (_group_with_a_failure(), StatusCode.ERROR),
+    ],
+)
+def test_span_status(error: BaseException, status_code: StatusCode) -> None:
+    """Stage spans too: an `Exception` sets ERROR; a stop (any other `BaseException`) leaves it unset."""
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    telemetry = Telemetry(tracer_provider=provider)
+    with pytest.raises(type(error)), telemetry.span("nona.upstream"):
+        raise error
+    (span,) = spans.get_finished_spans()
+    assert span.status.status_code is status_code
