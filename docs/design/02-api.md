@@ -56,21 +56,24 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[...], stream=True)
 
 ### What gets restored in a response
 
-`choices[].message.content`, `choices[].message.refusal`, `choices[].message.tool_calls[]` (`function.arguments`,
-`custom.input`), `choices[].message.function_call.arguments`, and the equivalent
+Every string inside `choices[]`: `message.content`, `message.refusal`, `message.audio.transcript`, citation titles,
+`logprobs` tokens, and tool-call arguments as JSON (`function.arguments`, `custom.input`, `function_call.arguments`),
+each restored once; and the equivalent
 `delta` fields in streaming chunks. Usage, ids and finish reasons pass through untouched.
 
 ### Optional request headers
 
 | Header | Values | Default |
 |---|---|---|
-| `X-Nona-Policy` | name of a policy profile from config | `default` |
-| `X-Nona-Dry-Run` | `true` → returns what *would* be sent upstream, sends nothing | `false` |
+| `X-Nona-Policy` | name of a policy profile from config. Until profiles land (#114), any value but `default` → `400` | `default` |
+| `X-Nona-Dry-Run` | `true` → `200` with the anonymized request body, exactly what *would* be sent upstream; sends nothing. Any value but `true`/`false` → `400` | `false` |
 | `X-Nona-Session` | random id, ≥ 128 bits → enables stateful mode (v0.2, ADR-0002, ADR-0006) | absent = stateless |
 
 ### Response headers (PII-free)
 
-`X-Nona-Request-Id`, `X-Nona-Entities: PERSON=3,PHONE=1`, `X-Nona-Overhead-Ms: 41`
+`X-Nona-Request-Id`, `X-Nona-Entities: PERSON=3,PHONE=1`, `X-Nona-Overhead-Ms: 41`. From the upstream, only retry
+hints, request ids and quotas are relayed (`retry-after`, `retry-after-ms`, `x-should-retry`, `x-request-id`,
+`x-ratelimit-*`, `openai-*`) with `content-type`; a body Nona rewrites as text is labelled UTF-8.
 
 ### Errors
 
@@ -79,8 +82,10 @@ Errors use the OpenAI error shape (`{"error": {"message", "type", "code"}}`) so 
 | HTTP | `code` | When |
 |---|---|---|
 | 503 | `nona_detector_unavailable` | Detector crashed or failed at runtime → **fail closed**, nothing forwarded. A model that is missing or fails to load never gets this far: it loads before the port opens, and `nona serve` exits; under `detection.ner: disabled` the model is never a reason for it, but a crashing recognizer still is |
-| 504 | `nona_detector_timeout` | Detection exceeded `detector_timeout_ms` |
+| 504 | `nona_detector_timeout` | Detection, including the wait for a detection slot, exceeded `detector_timeout_ms`. At most 4 detections run at once; a timed-out one keeps its slot until its thread ends |
+| 413 | `nona_body_too_large` | The body is over the size limit (8 MB by default) |
 | 422 | `nona_unsupported_content` | Image content under `on_image: reject`; audio or file content always |
+| 400 | `nona_stream_not_supported` | `stream: true` before streaming lands (S6) |
 | 400 | `nona_invalid_request` | The body isn't a valid chat request. The message lists the wrong fields by path and never quotes the request |
 | 502 | `nona_upstream_unavailable` | The upstream can't be reached |
 | 504 | `nona_upstream_timeout` | The upstream didn't answer within `upstream.timeout_s` |

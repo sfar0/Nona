@@ -320,22 +320,26 @@ def replace_request_texts(
 
 
 def restore_response(body: dict[str, JSON], restore: Callable[[str], str]) -> dict[str, JSON]:
-    """A copy of a chat completion with `restore` applied to each choice's `message.content`,
-    `message.refusal`, `message.tool_calls[]` (`function.arguments`, `custom.input`) and
-    `message.function_call.arguments` (02 §1). Usage, ids and finish reasons are untouched."""
+    """A copy of a chat completion with `restore` applied inside each choice (02 §1): tool-call arguments as
+    JSON (`function.arguments`, `custom.input`, `function_call.arguments`), every other string of the choice
+    (`content`, `refusal`, `audio.transcript`, citation titles, `logprobs` tokens) as text. Each string is
+    restored once: restoring twice would turn a placeholder the user typed into a value. `index` and
+    `finish_reason`, and ids, model and usage outside the choices, are untouched."""
     out = copy.deepcopy(body)
     choices = out.get("choices")
     if isinstance(choices, list):
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
+            for key, value in choice.items():
+                if key not in ("message", "index", "finish_reason"):
+                    choice[key] = restore_strings(value, restore)
             message = choice.get("message")
             if not isinstance(message, dict):
                 continue
-            for key in ("content", "refusal"):
-                value = message.get(key)
-                if isinstance(value, str):
-                    message[key] = restore(value)
+            for key, value in message.items():
+                if key not in ("tool_calls", "function_call"):
+                    message[key] = restore_strings(value, restore)
             calls = message.get("tool_calls")
             if isinstance(calls, list):
                 for call in calls:
@@ -343,3 +347,15 @@ def restore_response(body: dict[str, JSON], restore: Callable[[str], str]) -> di
                         _map_tool_call(call, restore, strict=False)
             _map_call(message, "function_call", "arguments", restore, strict=False)
     return out
+
+
+def restore_strings(value: JSON, restore: Callable[[str], str]) -> JSON:
+    """A copy of `value` with `restore` applied to every string value; keys are left alone. For upstream
+    error bodies, which can echo the prompt (02 §1)."""
+    if isinstance(value, str):
+        return restore(value)
+    if isinstance(value, list):
+        return [restore_strings(item, restore) for item in value]
+    if isinstance(value, dict):
+        return {key: restore_strings(item, restore) for key, item in value.items()}
+    return value

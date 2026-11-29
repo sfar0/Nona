@@ -15,6 +15,7 @@ from nona.core.walker import (
     replace_request_texts,
     request_texts,
     restore_response,
+    restore_strings,
 )
 
 
@@ -528,3 +529,54 @@ def test_prediction_refuses_refusal_parts() -> None:
     }
     with pytest.raises(MalformedPayloadError):
         request_texts(body)
+
+
+def test_restore_strings_values_only() -> None:
+    value: JSON = {
+        "error": {"message": "near PERSON_1", "PERSON_1": "PERSON_1", "n": 3, "list": ["PERSON_1", None]}
+    }
+    out = restore_strings(value, lambda t: t.replace("PERSON_1", "Sami"))
+    assert out == {"error": {"message": "near Sami", "PERSON_1": "Sami", "n": 3, "list": ["Sami", None]}}
+
+
+def test_restore_response_restores_every_other_choice_string() -> None:
+    response: dict[str, JSON] = {
+        "id": "PERSON_1-id",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"token": "PERSON_1", "logprob": -0.1}]},
+                "message": {
+                    "role": "assistant",
+                    "content": "hi PERSON_1",
+                    "audio": {"id": "a1", "transcript": "hi PERSON_1"},
+                    "annotations": [{"type": "url_citation", "url_citation": {"title": "About PERSON_1"}}],
+                },
+            }
+        ],
+    }
+    out = restore_response(response, lambda t: t.replace("PERSON_1", "Sami"))
+    choices = out["choices"]
+    assert isinstance(choices, list)
+    choice = choices[0]
+    assert isinstance(choice, dict)
+    assert choice["logprobs"] == {"content": [{"token": "Sami", "logprob": -0.1}]}
+    assert choice["message"] == {
+        "role": "assistant",
+        "content": "hi Sami",
+        "audio": {"id": "a1", "transcript": "hi Sami"},
+        "annotations": [{"type": "url_citation", "url_citation": {"title": "About Sami"}}],
+    }
+    assert out["id"] == "PERSON_1-id"  # outside the choices: ids, model, usage are untouched
+
+
+def test_restore_response_leaves_finish_reason_and_index() -> None:
+    response: dict[str, JSON] = {
+        "choices": [{"index": 0, "finish_reason": "PERSON_1", "message": {"content": "x"}}]
+    }
+    out = restore_response(response, lambda t: t.replace("PERSON_1", "Sami"))
+    choices = out["choices"]
+    assert isinstance(choices, list)
+    assert isinstance(choices[0], dict)
+    assert choices[0]["finish_reason"] == "PERSON_1"

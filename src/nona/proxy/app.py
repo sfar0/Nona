@@ -1,11 +1,11 @@
-"""The FastAPI app (02 §1). `create_app` takes a ready `Nona`, so this module never loads the NER model."""
+"""The FastAPI app (02 §1). `create_app` takes a ready `Nona`, so this module never loads the NER model.
+`ProxySettings` lives in `nona.proxy.settings` and is re-exported here."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from typing import Literal
 
 import httpx
 from fastapi import FastAPI, Request
@@ -15,18 +15,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from nona.core.pipeline import Nona
 from nona.core.walker import MalformedPayloadError, UnsupportedContentError
+from nona.proxy.chat import complete
 from nona.proxy.errors import NonaError, error_body
-from nona.proxy.upstream import Upstream
+from nona.proxy.settings import ProxySettings
 
-
-@dataclass(frozen=True)
-class ProxySettings:
-    """What the app needs from the config (#114 builds it from `nona.yaml`)."""
-
-    upstream_base_url: str = "https://api.openai.com/v1"
-    upstream_timeout_s: float = 120.0
-    on_image: Literal["reject", "passthrough"] = "reject"
-
+__all__ = ["ProxySettings", "create_app"]
+from nona.proxy.upstream import Upstream, relayed_headers
 
 _HTTP_CODES = {404: "nona_not_found", 405: "nona_method_not_allowed"}
 
@@ -52,6 +46,7 @@ def create_app(settings: ProxySettings, nona: Nona, *, ner: bool) -> FastAPI:
     app.state.settings = settings
     app.state.nona = nona
     app.state.ner = ner
+    slots = threading.BoundedSemaphore(settings.max_detections)
 
     @app.exception_handler(NonaError)
     async def _nona_error(_request: Request, exc: NonaError) -> JSONResponse:
@@ -93,11 +88,16 @@ def create_app(settings: ProxySettings, nona: Nona, *, ner: bool) -> FastAPI:
     async def healthz() -> dict[str, str | bool]:
         return {"status": "ready", "ner": ner}
 
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        return await complete(request, settings, nona, request.app.state.upstream, slots)
+
     @app.get("/v1/models")
     async def models(request: Request) -> Response:
         upstream: Upstream = request.app.state.upstream
         reply = await upstream.get("/models", request.headers)
         media_type = reply.headers.get("content-type")
-        return Response(reply.content, status_code=reply.status_code, media_type=media_type)
+        headers = relayed_headers(reply.headers)
+        return Response(reply.content, status_code=reply.status_code, media_type=media_type, headers=headers)
 
     return app
