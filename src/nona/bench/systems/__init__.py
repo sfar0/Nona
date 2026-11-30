@@ -12,11 +12,16 @@ Every configuration lives in this package, so anyone can rerun it with `nona ben
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from nona.bench.dataset import Conversation
 from nona.bench.systems.identity import IdentitySystem
 from nona.bench.systems.nona import NonaSystem
+
+if (
+    TYPE_CHECKING
+):  # the proxy and config stack (fastapi, OpenTelemetry…) loads only for a system that needs it
+    from nona.config import Loaded
 
 
 class System(Protocol):
@@ -28,20 +33,68 @@ class System(Protocol):
         ...
 
 
-def _nona_ner() -> System:
-    """Nona's default pipeline plus the NER model (ADR-0008). Needs the `ner` extra and `nona models pull`;
-    not the default `nona` system until #72 meets ADR-0008's conditions."""
-    from nona.core import Nona
-    from nona.core.recognizers import NerRecognizer, default_recognizers
-    from nona.models import load_ner_model
-
-    return NonaSystem(Nona([*default_recognizers(), NerRecognizer(load_ner_model())]), name="nona-ner")
+class BenchError(RuntimeError):
+    """A conversation that can't be scored: the proxy refused it (fail closed) or failed (a 500 can be the
+    harness's own mock upstream), or the upstream got something else than the conversation. The message
+    names the conversation, the status and Nona's error code, never its text."""
 
 
-SYSTEMS: Mapping[str, Callable[[], System]] = {
-    "identity": IdentitySystem,
-    "nona": NonaSystem,
+class Builds:
+    """The configs built for one `nona bench` run, one per `detection.ner` mode, so the NER model is loaded
+    once however many systems use it, and released with the run."""
+
+    def __init__(self) -> None:
+        self._loaded: dict[str, Loaded] = {}
+
+    def loaded(self, ner: Literal["required", "disabled"]) -> Loaded:
+        if ner not in self._loaded:
+            from nona.bench.systems.proxy import bench_config
+            from nona.config import build
+
+            self._loaded[ner] = build(bench_config(ner))
+        return self._loaded[ner]
+
+
+def _nona(builds: Builds) -> System:
+    """Nona as `nona serve` runs it with `detection.ner: disabled`: through the proxy, scored on what the
+    upstream receives (FR-21). Runs without the `ner` extra (#109)."""
+    from nona.bench.systems.proxy import ProxySystem
+
+    return ProxySystem(builds.loaded("disabled"), name="nona")
+
+
+def _nona_ner(builds: Builds) -> System:
+    """The same with `detection.ner: required`: the NER model (ADR-0008). Needs the `ner` extra and
+    `nona models pull`."""
+    from nona.bench.systems.proxy import ProxySystem
+
+    return ProxySystem(builds.loaded("required"), name="nona-ner")
+
+
+def _library(ner: Literal["required", "disabled"], name: str) -> Callable[[Builds], System]:
+    """The same `Nona` called as a library: the proxy taken out. `nona` and `nona-lib` must give the same
+    numbers (#115); a difference is the proxy's. It gets a detection cache of its own, so it never reads
+    back what the proxy run detected."""
+
+    def make(builds: Builds) -> System:
+        return NonaSystem(builds.loaded(ner).profiles["default"].with_own_cache(), name=name)
+
+    return make
+
+
+SYSTEMS: Mapping[str, Callable[[Builds], System]] = {
+    "identity": lambda _: IdentitySystem(),
+    "nona": _nona,
     "nona-ner": _nona_ner,
+    "nona-lib": _library("disabled", "nona-lib"),
+    "nona-ner-lib": _library("required", "nona-ner-lib"),
 }
 
-__all__ = ["SYSTEMS", "IdentitySystem", "NonaSystem", "System"]
+__all__ = [
+    "SYSTEMS",
+    "BenchError",
+    "Builds",
+    "IdentitySystem",
+    "NonaSystem",
+    "System",
+]
