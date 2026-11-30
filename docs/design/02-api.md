@@ -37,6 +37,9 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[...], stream=True)
 | `GET` | `/healthz` | `200` when the detector is ready (readiness). The model loads before the port opens, so a server that answers has it, or runs without it by config. The body says which: `{"status": "ready", "ner": true}`, or `"ner": false` under `detection.ner: disabled`. A detector error while serving fails that request (below), not readiness |
 | `GET` | `/metrics` | Prometheus metrics, PII-free (optional) |
 
+Paths are matched exactly: a trailing slash (`/v1/chat/completions/`) is a 404, not a redirect, so no answer shows
+a caller that isn't local whether the inspection API (§2) is on.
+
 ### What gets anonymized in a request
 
 | Field | Anonymized? | Note |
@@ -65,7 +68,7 @@ each restored once; and the equivalent
 
 | Header | Values | Default |
 |---|---|---|
-| `X-Nona-Policy` | name of a policy profile from config. Until profiles land (#114), any value but `default` → `400` | `default` |
+| `X-Nona-Policy` | name of a policy profile from `policies:` in the config (§5); an unknown name → `400` `unknown policy profile`, never echoed | `default` |
 | `X-Nona-Dry-Run` | `true` → `200` with the anonymized request body, exactly what *would* be sent upstream; sends nothing. Any value but `true`/`false` → `400` | `false` |
 | `X-Nona-Session` | random id, ≥ 128 bits → enables stateful mode (v0.2, ADR-0002, ADR-0006) | absent = stateless |
 
@@ -187,18 +190,33 @@ class Recognizer(Protocol):
 
 ```
 nona serve   [--config nona.yaml] [--port 8787] [--upstream https://api.openai.com/v1]
-nona scan    <file|->  [--config nona.yaml] [--format text|json|html]   # anonymize a file, print a diff
+nona scan    <file|->  [--config nona.yaml] [--format text|json]        # anonymize a file; json lists the entities
 nona bench   [--systems nona,presidio,llmguard] [--split dev] [--out results/]
 nona bench   --split test --published ...               # the frozen split: only for the published run
 nona models  pull   [--dir ~/.cache/nona/models]        # explicit, pinned, hash-checked download (NFR-3)
 ```
 
+`nona serve` and `nona scan` exit with code 2 on a config error and 1 when the model can't load (the message says
+whether to install the `ner` extra or run `nona models pull`); the port opens only after the model has loaded.
+`nona serve` runs uvicorn with its access log off, and prints stdlib log records without exception messages
+(`nona.serve`). `nona scan --format json` prints the `/v1/nona/anonymize` shape without `timing_ms`; an HTML view
+waits for the demo page (FR-18).
+
 ## 5. Configuration (`nona.yaml`)
 
 `nona serve`, `nona scan` and `Nona.from_config` read only the file given with `--config` (or as the argument), and
 use the defaults below when none is given. A file in the working directory is never picked up on its own, so a stray
-`nona.yaml` can't turn the model off or change the upstream. A named file that doesn't exist is an error. The path of
-the file loaded is logged at startup.
+`nona.yaml` can't turn the model off or change the upstream. A named file that doesn't exist is an error. `nona serve`
+and `nona scan` print the path of the file loaded (or `defaults`) on stderr, and `nona serve` logs it at startup.
+
+Validation is strict (`nona.config`): an unknown key, a key repeated in one mapping, or a value of the wrong
+kind (`ner: off`, which YAML reads as `false`; `port: "8787"`) is a config error. It names the section and the
+config's own keys, and shows any other key as `?` (a list written without its dashes turns its terms into keys):
+it never quotes a value. In v0.1 some keys accept only what Nona does today, and anything else is a config error:
+`languages` (all four), `ner_model` (the pinned model), `custom_recognizers` (empty), `on_detector_error`
+(`reject`) and `log_bodies` (`false`). `sessions` is checked but has no effect until stateful mode (v0.2).
+A policy profile is merged over the defaults, so a profile that lists only `PERSON` still redacts `CARD`;
+`X-Nona-Policy` and the `policy` field of `/v1/nona/anonymize` pick one by name.
 
 ```yaml
 upstream:
@@ -220,10 +238,10 @@ detection:
   ner_model: urchade/gliner_multi-v2.1    # revision and file hashes pinned in nona.models (ADR-0008)
   ner_threshold: 0.5                      # ADR-0008: 0.4 finds 2 more names but doubles touched distractors
   detector_timeout_ms: 2000
-  custom_recognizers:
-    - name: client_ref
-      type: CUSTOMER_ID
-      pattern: '\bCL-\d{6}\b'
+  custom_recognizers: []                  # later (FR-4); a recognizer listed here is a config error in v0.1:
+                                          #   - name: client_ref
+                                          #     type: CUSTOMER_ID
+                                          #     pattern: '\bCL-\d{6}\b'
   allowlist: ["Acme Corp", "Nona"]
   denylist:  ["Projet Jasmin"]
 policies:

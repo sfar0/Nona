@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import traceback
 from collections.abc import Iterator, Sequence
 
 import pytest
@@ -23,7 +24,15 @@ from nona.core.pseudonymize import AnonymizedConversation
 from nona.core.recognizers import default_recognizers
 from nona.core.recognizers.ner import NerRecognizer
 from nona.proxy.app import ProxySettings, create_app
-from nona.proxy.telemetry import LOG_FIELDS, SPAN_ATTRIBUTES, Outcome, Source, Telemetry, source
+from nona.proxy.telemetry import (
+    LOG_FIELDS,
+    SPAN_ATTRIBUTES,
+    Outcome,
+    Source,
+    Telemetry,
+    source,
+    stop_part,
+)
 from tests.core.test_ner import FakeModel
 from tests.proxy.test_chat import TEXT, UPSTREAM, ask, completion
 
@@ -442,3 +451,142 @@ def test_span_status(error: BaseException, status_code: StatusCode) -> None:
         raise error
     (span,) = spans.get_finished_spans()
     assert span.status.status_code is status_code
+
+
+def _dispatch_raising(o: Observed, error: BaseException) -> BaseException:
+    """Runs the middleware with `call_next` raising `error`; what escaped it (#121)."""
+    app = o.client.app
+    dispatch = next(m.kwargs["dispatch"] for m in app.user_middleware)  # type: ignore[attr-defined]
+
+    async def call_next(_request: Request) -> Response:
+        raise error
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/healthz",
+        "headers": [],
+        "query_string": b"",
+        "app": app,
+    }
+    try:
+        asyncio.run(dispatch(Request(scope), call_next))
+    except BaseException as escaped:
+        return escaped
+    pytest.fail("nothing escaped the middleware")
+
+
+def test_failure_during_cancellation_reraises_only_the_stop() -> None:
+    """#121: uvicorn logs what escapes the app with its traceback. A failing member's message can quote the
+    request, so only the stop goes on; the failure is logged by class name only."""
+    o = Observed()
+    failure = RuntimeError("Ahmed Ben Salem 22 123 456")
+    escaped = _dispatch_raising(o, BaseExceptionGroup("task group", [failure, asyncio.CancelledError()]))
+    assert isinstance(escaped, BaseExceptionGroup)
+    assert not escaped.split(Exception)[0]  # no failing member left
+    printed = "".join(traceback.format_exception(escaped))
+    assert "Ahmed" not in printed
+    assert "22 123 456" not in printed
+    line = next(line for line in o.lines() if line["outcome"] == "internal_error")
+    assert line["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), Stop()])
+def test_plain_stop_reraised_unchanged(error: BaseException) -> None:
+    assert _dispatch_raising(Observed(), error) is error
+
+
+def _cancelled_while_handling(message: str) -> asyncio.CancelledError:
+    """A cancellation raised inside an `except` block: its `__context__` is the error being handled."""
+    try:
+        try:
+            raise RuntimeError(message)
+        except RuntimeError:
+            raise asyncio.CancelledError  # noqa: B904 - chained on purpose
+    except asyncio.CancelledError as stop:
+        return stop
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        BaseExceptionGroup("g", [RuntimeError("x"), _cancelled_while_handling("Ahmed Ben Salem")]),
+        BaseExceptionGroup("Ahmed Ben Salem", [RuntimeError("x"), asyncio.CancelledError()]),
+        _cancelled_while_handling("Ahmed Ben Salem"),
+        BaseExceptionGroup("Ahmed Ben Salem", [asyncio.CancelledError()]),
+        asyncio.CancelledError("Ahmed Ben Salem"),
+    ],
+)
+def test_what_escapes_carries_no_text(error: BaseException) -> None:
+    """#121, review of #123: a kept stop can chain the failure it interrupted, and a group's own message or
+    notes can quote anything. What goes on to uvicorn is a fresh stop."""
+    if isinstance(error, BaseExceptionGroup):
+        error.add_note("Ahmed Ben Salem")
+    escaped = _dispatch_raising(Observed(), error)
+    assert "Ahmed" not in "".join(traceback.format_exception(escaped))
+    assert not isinstance(escaped, Exception)
+
+
+def _through_the_stack(o: Observed, error: BaseException) -> BaseException:
+    """A route raising `error`, called through the whole ASGI app (Starlette's middleware runs the route in a
+    task group of its own); what escaped the app."""
+    app = o.client.app
+
+    @app.get("/boom")  # type: ignore[attr-defined]
+    async def boom() -> None:
+        raise error
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": "/boom", "raw_path": b"/boom", "root_path": "", "query_string": b"", "headers": [],
+        "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }  # fmt: skip
+    sent: list[object] = []
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: object) -> None:
+        sent.append(message)
+
+    try:
+        asyncio.run(app(scope, receive, send))  # type: ignore[arg-type]
+    except BaseException as escaped:
+        return escaped
+    pytest.fail("nothing escaped the app")
+
+
+def test_group_from_a_route_reaches_the_server_without_text() -> None:
+    """Review of #123: a route's group skips the middleware's own `except` (Starlette's task group re-raises
+    it from outside), so it is cleaned below the middleware too."""
+    o = Observed()
+    error = BaseExceptionGroup("g", [RuntimeError("Ahmed Ben Salem 22 123 456"), asyncio.CancelledError()])
+    escaped = _through_the_stack(o, error)
+    printed = "".join(traceback.format_exception(escaped))
+    assert "Ahmed" not in printed
+    assert "22 123 456" not in printed
+    line = next(line for line in o.lines() if line.get("route") == "other")
+    assert line["outcome"] == "internal_error"
+    assert line["error_type"] == "RuntimeError"
+
+
+def test_fresh_stops_stay_anyio_cancellations() -> None:
+    """anyio recognises its own cancellation by a message on the CancelledError or one in its `__context__`
+    chain; a fresh copy must keep that, or an enclosing cancel scope won't absorb it."""
+    from anyio._backends._asyncio import is_anyio_cancellation
+
+    marked = asyncio.CancelledError("Cancelled via cancel scope 10ab")
+    rest = stop_part(BaseExceptionGroup("g", [RuntimeError("x"), marked]))
+    assert isinstance(rest, BaseExceptionGroup)
+    (member,) = rest.exceptions
+    assert isinstance(member, asyncio.CancelledError)
+    assert is_anyio_cancellation(member)
+
+
+@pytest.mark.parametrize(("code", "kept"), [("fatal", 1), (3, 3), (None, None)])
+def test_fresh_system_exit_keeps_failing(code: object, kept: object) -> None:
+    rest = stop_part(BaseExceptionGroup("g", [RuntimeError("x"), SystemExit(code)]))
+    assert isinstance(rest, BaseExceptionGroup)
+    (member,) = rest.exceptions
+    assert isinstance(member, SystemExit)
+    assert member.code == kept

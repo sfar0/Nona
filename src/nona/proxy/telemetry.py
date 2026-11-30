@@ -15,6 +15,7 @@ in a registry of their own, read through `GET /metrics`.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sys
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
     from nona.proxy.settings import ProxySettings
 
 OTHER = "other"
-ROUTES = frozenset({"/v1/chat/completions", "/v1/models", "/healthz", "/metrics"})
+ROUTES = frozenset({"/v1/chat/completions", "/v1/models", "/healthz", "/metrics", "/v1/nona/anonymize"})
 METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 CUSTOM = "custom"
 RECOGNIZERS = frozenset({r.name for r in default_recognizers()} | {NER})
@@ -126,6 +127,51 @@ def recognizer_label(name: str) -> str:
     return name if name in RECOGNIZERS else CUSTOM
 
 
+def _bare(exc: BaseException) -> bool:
+    """Nothing in `exc` can carry text: no arguments, notes, cause or shown context, not a group."""
+    return (
+        not isinstance(exc, BaseExceptionGroup)
+        and not exc.args
+        and not getattr(exc, "__notes__", None)
+        and exc.__cause__ is None
+        and (exc.__context__ is None or exc.__suppress_context__)
+    )
+
+
+def _fresh(stop: BaseException) -> BaseException:
+    """A new stop of the same kind, with nothing printable from the old one but `SystemExit`'s integer code.
+    The old one stays as its `__context__`, not shown (`__suppress_context__`): anyio walks that chain to
+    recognise its own cancellation ("Cancelled via cancel scope …"), and a traceback doesn't print it."""
+    if isinstance(stop, BaseExceptionGroup):
+        return BaseExceptionGroup("stopped", [_fresh(member) for member in stop.exceptions])
+    fresh: BaseException
+    if isinstance(stop, SystemExit):
+        code = stop.code
+        fresh = SystemExit(code if code is None or isinstance(code, int) else 1)  # a message exits with 1
+    else:
+        try:
+            fresh = type(stop)()
+        except Exception:  # a stop class that needs arguments
+            fresh = asyncio.CancelledError()
+    fresh.__context__ = stop
+    fresh.__suppress_context__ = True
+    return fresh
+
+
+def stop_part(exc: BaseException) -> BaseException:
+    """What of `exc` may go on to the server once Nona has logged it (#121). uvicorn prints it with its
+    traceback, and anything in it can quote the request: a failing member's message, a group's message or
+    notes, a failure a cancellation interrupted (its `__context__`). So `exc` itself only when bare (a plain
+    `CancelledError`), else a fresh copy of its stop members. A group that reaches here with a failure in it
+    has at least one stop member, or `except Exception` would have taken it."""
+    if _bare(exc):
+        return exc
+    if isinstance(exc, BaseExceptionGroup) and not stopped(exc):
+        rest = exc.split(Exception)[1]
+        return _fresh(rest if rest is not None else exc)
+    return _fresh(exc)
+
+
 def stopped(exc: BaseException) -> bool:
     """A stop, not a failure: any `BaseException` that isn't an `Exception` (a cancellation, Ctrl+C,
     `SystemExit`). A group stops only if none of its members failed."""
@@ -174,6 +220,7 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_CONFIG_SOURCE = re.compile(r"defaults|/[^\x00-\x1f]{0,1023}")
 _ENTITY_TYPES = frozenset(t.value for t in EntityType)
 
 
@@ -217,7 +264,7 @@ SPAN_ATTRIBUTES: dict[str, Check] = {
     "nona.dry_run": _boolean,
 }
 LOG_FIELDS: dict[str, Check] = {
-    "event": _one_of(frozenset({"request", "internal_error"})),
+    "event": _one_of(frozenset({"request", "internal_error", "startup", "ner_disabled", "exposed_host"})),
     "level": _one_of(frozenset({"debug", "info", "warning", "error", "critical"})),
     "timestamp": _matches(_ISO),
     "request_id": _matches(_HEX32),
@@ -234,6 +281,11 @@ LOG_FIELDS: dict[str, Check] = {
     "messages": _count,
     "entities": _entity_counts,
     "dry_run": _boolean,
+    # startup (`nona serve`): the config file loaded (an absolute path the operator chose) or `defaults`
+    "config": _matches(_CONFIG_SOURCE),
+    "ner": _boolean,
+    "profiles": _count,
+    "host_loopback": _boolean,
 }
 
 
@@ -323,6 +375,8 @@ class RequestRecord:
     entities: dict[str, int] = field(default_factory=lambda: {})
     dry_run: bool | None = None
     overhead_ms: int | None = None
+    # the class of a failure that came with a stop, set below the middleware (`app._CleanStops`)
+    failure: str | None = None
 
 
 class RequestObserver:
@@ -371,6 +425,11 @@ class RequestObserver:
     def cache(self, *, hit: bool) -> None:
         if self._open:
             self._telemetry.metrics.cache.labels("hit" if hit else "miss").inc()
+
+    def durations(self) -> dict[Stage | ProxyStage, float]:
+        """Seconds per stage so far, summed over the messages."""
+        with self._lock:
+            return dict(self._durations)
 
     def finish(self) -> None:
         with self._lock:
@@ -426,7 +485,8 @@ class Telemetry:
 
     @classmethod
     def from_settings(cls, settings: ProxySettings) -> Telemetry:
-        return cls(tracer_provider=_tracer_provider(settings))
+        level = logging.getLevelNamesMapping()[settings.log_level.upper()]
+        return cls(tracer_provider=_tracer_provider(settings), log_level=level)
 
     def shutdown(self) -> None:
         """Flush and stop the span exporter, if any."""
