@@ -46,7 +46,7 @@ a caller that isn't local whether the inspection API (§2) is on.
 |---|---|---|
 | `messages[].content` (string) | ✅ | All roles, including `system` and earlier `assistant` turns (ADR-0002) |
 | `messages[].content[]` parts of type `text` | ✅ | `image_url` parts → rejected with `422` by default (policy `on_image: reject \| passthrough`, images only). `input_audio` and `file` parts → always `422`, their data can't be scanned. Any other part type → `400` |
-| `messages[].tool_calls[].function.arguments` | ✅ | Parsed as JSON: **keys, string values and numbers of 6+ digits** are scanned; a masked number becomes a quoted placeholder, so the JSON stays valid (restored, it comes back as a string). Arguments that don't parse, repeat a key or hold NaN/Infinity are scanned whole, as one text, escapes decoded |
+| `messages[].tool_calls[].function.arguments` | ✅ | Parsed as JSON: **keys, string values and numbers of 6+ digits** are scanned; a masked number becomes a quoted placeholder, so the JSON stays valid (restored, it comes back as a string). Arguments that don't parse, repeat a key or hold NaN/Infinity are scanned whole, as one text, escapes decoded; arguments nested past Python's stack are refused (`400`) |
 | `messages[].tool_calls[].custom.input` | ✅ | Free text of a custom tool call |
 | `messages[role=tool].content` | ✅ | Tool results often contain the most PII |
 | `messages[].name`, `user` | ✅ | `user` is often an email. On `role: function` messages, `name` is the function's and isn't scanned |
@@ -63,6 +63,20 @@ Every string inside `choices[]`: `message.content`, `message.refusal`, `message.
 `logprobs` tokens, and tool-call arguments as JSON (`function.arguments`, `custom.input`, `function_call.arguments`),
 each restored once; and the equivalent
 `delta` fields in streaming chunks. Usage, ids and finish reasons pass through untouched.
+
+One rule reads every JSON answer, whole or one stream event at a time (`nona.core.jsonio`, #138): only strings
+change. Every number is written back as the upstream wrote it (`1.10`, `1E5`, and `NaN`, `-Infinity` or `1e999`,
+which aren't JSON but which servers send, a Python server's `-inf` logprob for one); a repeated key keeps its last
+value, as every client's parser does; a string holding a lone surrogate (`"\ud83d"`, an emoji cut between two
+chunks) goes out `\u`-escaped, since it can't be sent as UTF-8. JSON that can't be read (cut short, or nested
+deeper than 128 levels) is restored as text, each value escaped as a JSON string would hold it, so `O"Brien`
+can't break it. The content type alone decides, never the text's shape: a whole answer typed as JSON
+(`application/json`, `*+json`) follows these rules, a stream event always does (JSON by protocol, so a plain-text
+event shows `O\"Brien`), and any other text is restored as is, so a completion mislabelled `text/plain` is
+restored as plain text (#199). Streamed, an unreadable event is restored on its own: text held from the events
+before stays held, so a chunk nested that deep can come out ahead of it. Integers are read as Python ints: `-0`
+comes back as `0`. A `message` that is a string is restored as text. Tool-call arguments nested past Python's stack are
+left as the model wrote them.
 
 ### Streaming
 

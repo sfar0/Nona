@@ -142,8 +142,8 @@ def test_non_streaming_counts_unknown_placeholders(upstream: respx.MockRouter) -
     assert counted == {"PERSON": 1.0, "EMAIL": 1.0, "PHONE": None}
 
 
-def test_unknown_placeholders_counted_once_when_json_falls_back_to_text(upstream: respx.MockRouter) -> None:
-    # `\ud83d` parses but can't be sent as UTF-8: the answer goes down the text path; PERSON_9 counts once
+def test_unknown_placeholders_counted_once_with_a_lone_surrogate(upstream: respx.MockRouter) -> None:
+    # `\ud83d` parses but can't be sent as UTF-8: written escaped (#136); PERSON_9 counts once
     answer = json.dumps(completion("PERSON_9 \ud83d")).encode()
     upstream.post("/chat/completions").respond(
         200, content=answer, headers={"content-type": "application/json"}
@@ -407,11 +407,26 @@ def test_deeply_nested_body_is_invalid(upstream: respx.MockRouter) -> None:
     assert not route.called
 
 
+def test_request_arguments_past_the_parsers_stack_are_refused(upstream: respx.MockRouter) -> None:
+    """Never scanned as text and forwarded (#138 keeps `_map_request`'s refusal)."""
+    route = upstream.post("/chat/completions").respond(200, json=completion("ok"))
+    arguments = "[" * 200_000 + '"Ahmed Ben Salem"' + "]" * 200_000
+    call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}
+    body = {"model": "m", "messages": [{"role": "assistant", "content": None, "tool_calls": [call]}]}
+    with client() as c:
+        response = c.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400
+    assert "nested too deeply" in response.json()["error"]["message"]
+    assert "Ahmed" not in response.text
+    assert not route.called
+
+
 @pytest.mark.parametrize(
     "raw",
-    [b'{"choices": [], "score": NaN, "who": "PERSON_1"}', b'{"x": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"],
+    [b'{"choices": [], "who": "PERSON_1"', b'{"x": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"],
 )
 def test_odd_upstream_json_relayed_as_text(upstream: respx.MockRouter, raw: bytes) -> None:
+    """JSON that can't be read (cut short, deeper than Nona walks) is restored as text (#138)."""
     upstream.post("/chat/completions").respond(200, content=raw, headers={"content-type": "application/json"})
     with client() as c:
         response = c.post("/v1/chat/completions", json=ask(c, TEXT))
@@ -437,12 +452,19 @@ def test_overflowing_number_in_body_is_invalid(upstream: respx.MockRouter) -> No
     assert not route.called
 
 
-def test_overflowing_number_in_reply_is_relayed_as_text(upstream: respx.MockRouter) -> None:
-    raw = b'{"choices": [], "score": 1e999, "who": "PERSON_1"}'
+def test_overflowing_number_in_reply_is_written_back_as_sent(upstream: respx.MockRouter) -> None:
+    """#138: read as JSON with the number kept as written, not sent down the text path; outside the choices
+    nothing is restored, as for any completion (02 §1)."""
+    raw = (
+        b'{"choices": [{"index": 0, "message": {"content": "PERSON_1"}}], "score": 1e999, "who": "PERSON_1"}'
+    )
     upstream.post("/chat/completions").respond(200, content=raw, headers={"content-type": "application/json"})
     with client() as c:
         response = c.post("/v1/chat/completions", json=ask(c, TEXT))
-    assert response.text == '{"choices": [], "score": 1e999, "who": "Ahmed Ben Salem"}'
+    assert response.text == (
+        '{"choices": [{"index": 0, "message": {"content": "Ahmed Ben Salem"}}], '
+        '"score": 1e999, "who": "PERSON_1"}'
+    )
 
 
 @pytest.mark.parametrize(
