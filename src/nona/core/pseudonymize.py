@@ -147,15 +147,18 @@ class Pseudonymizer:
         self._linker = Linker()
         self._messages: list[_Message] = []
         self._redacted: dict[tuple[EntityType, str], None] = {}  # redacted surfaces, for propagation
+        self._unwidened: dict[tuple[EntityType, str], None] = {}  # widened values as found, for propagation
 
     def policy(self, etype: EntityType) -> Policy:
         return self._policies.get(etype, Policy.PSEUDONYMIZE)
 
     def known_surfaces(self) -> list[tuple[EntityType, str]]:
         """Every surface form of every pseudonymized entity so far, and every redacted value, for forward
-        propagation: a redacted card must stay redacted when it comes back."""
+        propagation: a redacted card must stay redacted when it comes back. A value widened over the digits
+        after it (`01234567\u03018`, so its placeholder isn't followed by one, #150) also propagates as it was
+        before widening: a later bare `01234567\u0301` is masked too."""
         linked = [(e.type, s) for e in self._linker.entities if e.propagates for s in e.surfaces]
-        return [*linked, *self._redacted]
+        return [*linked, *self._redacted, *self._unwidened]
 
     def seeds(self) -> dict[str, frozenset[str]]:
         """Folded surface form → the tokens look-ahead may spread when that form is propagated (the seeds of
@@ -169,11 +172,17 @@ class Pseudonymizer:
         return out
 
     def add(
-        self, original: str, spans: Iterable[Span], seeds: AbcMapping[Span, frozenset[str]] | None = None
+        self,
+        original: str,
+        spans: Iterable[Span],
+        seeds: AbcMapping[Span, frozenset[str]] | None = None,
+        unwidened: AbcMapping[Span, Span] | None = None,
     ) -> str:
         """Pseudonymize the next message from its resolved (non-overlapping) spans; return its text.
 
         `seeds` gives, for PERSON spans, the tokens look-ahead may spread for their entity (`seeds()`).
+        `unwidened` gives, for a span widened over the digits after it, the span as found (#150): that form
+        propagates too (`known_surfaces`).
         """
         ordered = sorted(spans, key=Span.sort_key)
         for a, b in itertools.pairwise(ordered):
@@ -182,6 +191,9 @@ class Pseudonymizer:
         watch = observer()
         with watch.stage(Stage.LINK):
             kept = [s for s in ordered if self.policy(s.type) is not Policy.KEEP]
+            for span in kept:
+                if unwidened and span in unwidened:
+                    self._unwidened[(span.type, unwidened[span].text_in(original))] = None
             kept = sorted([*kept, *self._colliding_literals(original, kept)], key=Span.sort_key)
             reversible = [s for s in kept if self.policy(s.type) is Policy.PSEUDONYMIZE]
             seeds = seeds or {}

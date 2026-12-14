@@ -40,6 +40,12 @@ to letters on its left (`telPHONE_1`): restore doesn't write those back, so the 
 but no value went upstream (#87). The second pass only searches what no first-pass span covers, so it never
 takes the resolver's pick away from a value found before.
 
+A structured value's placeholder is never followed by a decimal digit, which restore would read as part of
+its number (`IP_ADDRESS_1` + `1` = `IP_ADDRESS_11`, another value): the span is widened over the digits right
+after it (`fe80::\u03011`, a match cut inside a character's cluster), up to the next span that isn't written
+as it is (`_never_before_a_digit`, #150). Names aren't widened: their surface is what linking reads (#204);
+the case left is #205.
+
 Fail closed (ADR-0003): if any recognizer raises, `anonymize` raises `DetectorError` and returns nothing.
 A partly masked text is never produced, so a caller can't forward it by mistake.
 """
@@ -47,13 +53,14 @@ A partly masked text is never produced, so a caller can't forward it by mistake.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import os
 import re
 from collections.abc import Iterable, Sequence
 from collections.abc import Mapping as AbcMapping
 from typing import TypedDict
 
-from nona.core.boundaries import BLANK, GLUED_PLACEHOLDER, PROCLITICS
+from nona.core.boundaries import BLANK, GLUED_PLACEHOLDER, NAME_TYPES, PROCLITICS
 from nona.core.cache import DetectionCache, cache_key, fingerprint
 from nona.core.canonical import canonical_tokens, compatible, name_words
 from nona.core.checksums import iban_valid
@@ -215,6 +222,51 @@ def _as_people(
     return out
 
 
+def _never_before_a_digit(
+    text: str, spans: list[Span], keep: set[Span]
+) -> tuple[dict[Span, Span], set[Span]]:
+    """Each structured value (an IP, an IBAN, a CIN…: not a name) widened over the decimal digits right after
+    it, so its placeholder is never followed by one (#150): restore reads `\\d` right after a placeholder as
+    part of its number. `fe80::\\u0301`, a match cut inside the `:` cluster of `fe80::\\u03011`, gave
+    `IP_ADDRESS_1` + `1`, restored as the 11th address. Only a digit right there counts: restore's number ends
+    at anything else, a mark included, so digits past another mark (`fe80::\\u03011\\u03012`) stay as the
+    recognizer left them. Widening masks more, never less (ADR-0003); a redacted span (`[CARD]`) is widened
+    too, so the digits glued to it are gone with it.
+
+    Names (`NAME_TYPES`) aren't widened: a widened name becomes the person's surface, which linking,
+    propagation and restore all read (#204). So a name ending in a mark glued to digits (`Ìfẹ́12`) still gives
+    `PERSON_1` + `12` = `PERSON_112`: restore leaves it as written while that number isn't issued (the name
+    doesn't come back), and writes the 112th person once it is (#205).
+
+    The widening stops at the next span that gets a placeholder or a `[TYPE]`, which then follows; a span
+    written as it is (`keep`, an ORGANIZATION) doesn't stop it: one the widening reaches is dropped, its
+    digits masked with the value. Returns the spans that change, and those dropped."""
+    ordered = sorted(spans, key=lambda s: s.start)
+    limits: list[int] = []
+    limit = len(text)
+    for span in reversed(ordered):  # each span's limit: the start of the next one that isn't kept
+        limits.append(limit)
+        if span not in keep:
+            limit = span.start
+    limits.reverse()
+    widened: dict[Span, Span] = {}
+    dropped: set[Span] = set()
+    for k, span in enumerate(ordered):
+        if span in keep or span.type in NAME_TYPES:
+            continue
+        end = span.end
+        while end < limits[k] and text[end].isdecimal():
+            end += 1
+        if end == span.end:
+            continue
+        widened[span] = dataclasses.replace(span, end=end)
+        j = k + 1
+        while j < len(ordered) and ordered[j].start < end:  # only kept spans lie before the limit
+            dropped.add(ordered[j])
+            j += 1
+    return widened, dropped
+
+
 def _behind_clitics(text: str, recognized: Sequence[Span], propagated: Sequence[Span]) -> list[Span]:
     """A recognizer name span that is a propagated form behind one or two Arabic clitics, maybe with what
     normalization drops around them (`لـ`, `لِ`), starts at the form (module docstring), so `لزكرياء` links to
@@ -294,7 +346,8 @@ class Nona:
         return twin
 
     def detect(self, text: str) -> list[Span]:
-        """Resolved spans over `text`, before any policy is applied."""
+        """Resolved spans over `text`, as `anonymize` uses them: the policies say which spans are written as
+        they are (an ORGANIZATION), and the others are widened over the digits right after them (#150)."""
         return self._detect(text, ())[0]
 
     def _detect(
@@ -302,14 +355,24 @@ class Nona:
         text: str,
         known: Iterable[tuple[EntityType, str]],
         seeds: AbcMapping[str, frozenset[str]] | None = None,
-    ) -> tuple[list[Span], dict[Span, frozenset[str]]]:
-        """Resolved spans, and the seeds of each PERSON span (see the module docstring). `seeds` are the
-        earlier messages' (`Pseudonymizer.seeds`)."""
+    ) -> tuple[list[Span], dict[Span, frozenset[str]], dict[Span, Span]]:
+        """Resolved spans, the seeds of each PERSON span (see the module docstring), and each widened span's
+        span before widening (`_never_before_a_digit`, #150). `seeds` are the earlier messages'
+        (`Pseudonymizer.seeds`)."""
         watch = observer()
         with watch.stage(Stage.NORMALIZE):
             doc = normalize(text)
         with watch.stage(Stage.DETECT):
-            return self._detect_in(doc, text, known, seeds)
+            spans, span_seeds = self._detect_in(doc, text, known, seeds)
+            keep = {s for s in spans if self._policies.get(s.type) is Policy.KEEP}
+            widened, dropped = _never_before_a_digit(text, spans, keep)
+            if not widened:
+                return spans, span_seeds, {}
+            return (
+                [widened.get(s, s) for s in spans if s not in dropped],
+                {widened.get(s, s): t for s, t in span_seeds.items() if s not in dropped},
+                {w: s for s, w in widened.items()},
+            )
 
     def _detect_in(
         self,
@@ -491,8 +554,10 @@ class Nona:
         """Anonymize a conversation with one shared mapping. Causal: message `i` depends only on `0..i`."""
         pseudonymizer = Pseudonymizer(self._policies)
         for text in messages:
-            spans, seeds = self._detect(text, pseudonymizer.known_surfaces(), pseudonymizer.seeds())
-            pseudonymizer.add(text, spans, seeds)
+            spans, seeds, unwidened = self._detect(
+                text, pseudonymizer.known_surfaces(), pseudonymizer.seeds()
+            )
+            pseudonymizer.add(text, spans, seeds, unwidened)
         with observer().stage(Stage.REWRITE):
             return pseudonymizer.result()
 
