@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 
+from nona.core.boundaries import INVISIBLE
 from nona.core.normalize import NormalizedDoc
 from nona.core.recognizers.span import to_span
 from nona.core.types import EntityType, Span
@@ -25,13 +26,26 @@ WINDOW = 5  # word tokens on each side
 _NUMBER = re.compile(r"(?<![\w.,/-])\d{8}(?![^\W_]|[.,/-]\d)")  # `_` after it hides nothing (#93)
 _WORD = re.compile(r"\w+")
 # Matched on the normalized (lower-case) view. `carte` alone is in the list on purpose (deep dive A): a bank
-# card number is 13-19 digits, so it can't be mistaken for 8.
+# card number is 13-19 digits, so it can't be mistaken for 8. A missed cue leaks the CIN (#104), so the words
+# of a two-word cue may be split by any whitespace (line breaks too), what the eye doesn't see or a hyphen; a
+# dotted cue may have whitespace around its dots (`C. I. N.`, `ب .ت .و`).
+# Not handled (#208): keys joined by `_` (`national_id`, `cin_number`): `_` stays part of a word, so a typed
+# placeholder (`NATIONAL_ID_1`) can never read as a cue. Nor other punctuation inside a cue (`national.id`,
+# `ID/card`), blank-looking letters (U+3164), an invisible character or an accent inside a cue word, words
+# joined only by what normalization drops (tatweel), or a CIN glued to its cue (`CIN-07311842`,
+# `no.07311842`). Arabic cues with a clitic (`وبطاقة`, `بطاقتي`): #209.
+_JOIN = rf"[\s\-\u2010-\u2015\u2212{INVISIBLE}]+"
+_GAP = rf"[\s{INVISIBLE}]*"
 CONTEXT = re.compile(
     r"(?<!\w)(?:"
-    r"cin|c\.i\.n\.?|carte|identité|identite|national id|identity card|id card"
-    r"|بطاقة|ب\.ت\.و|التعريف"
+    rf"cin|c{_GAP}\.{_GAP}i{_GAP}\.{_GAP}n\.?|carte|identité|identite"
+    rf"|national{_JOIN}id|identity{_JOIN}card|id{_JOIN}card"
+    rf"|بطاقة|ب{_GAP}\.{_GAP}ت{_GAP}\.{_GAP}و|التعريف"
     r")(?!\w)"
 )
+# Every cue, overlapping ones included: in `national-id card`, `id card` also counts from `id`, so the longer
+# `national-id` can't push a number 5 tokens after `id` out of the window (#104).
+_ANY_CUE = re.compile(rf"(?=({CONTEXT.pattern}))")
 
 # Labels of other 8-digit numbers: order, invoice, parcel, tracking, receipt, reference. Only nouns that
 # can't be read another way, since a label that drops a real CIN leaks it: `de suivi`, not `suivi`;
@@ -86,16 +100,17 @@ class CinRecognizer:
 
         cued: set[int] = set()
         first_after = [n.start() for n in numbers]
-        for cue in CONTEXT.finditer(text):
+        for cue in _ANY_CUE.finditer(text):
             # The whole cue must fit in the 5 tokens next to the number.
-            j = bisect_left(first_after, cue.end())
+            start, end = cue.span(1)
+            j = bisect_left(first_after, end)
             k = j
-            while k < len(numbers) and words(cue.start(), numbers[k].start()) <= WINDOW:
+            while k < len(numbers) and words(start, numbers[k].start()) <= WINDOW:
                 if k == j or not _own_label(text[numbers[k - 1].end() : numbers[k].start()]):
                     cued.add(k)
                 k += 1
             k = j - 1
-            while k >= 0 and words(numbers[k].end(), cue.end()) <= WINDOW:
+            while k >= 0 and words(numbers[k].end(), end) <= WINDOW:
                 cued.add(k)
                 k -= 1
         return [

@@ -28,6 +28,32 @@ def found(text: str) -> list[str]:
         ("بطاقة ١٢٣٤٥٦٧٨", ["١٢٣٤٥٦٧٨"]),  # Eastern Arabic digits, reported as written
         ("ب.ت.و عدد 08123456", ["08123456"]),
         ("national ID 08123456", ["08123456"]),
+        # A two-word cue's words may be split by any whitespace, line breaks too: a missed cue leaks (#104).
+        ("identity  card 07311842", ["07311842"]),
+        ("national\nid 07311842", ["07311842"]),
+        ("id\tcard 07311842", ["07311842"]),
+        ("Identity \r\n Card: 07311842", ["07311842"]),
+        ("national\u2028id 07311842", ["07311842"]),
+        ("07311842 is my identity\n\ncard number", ["07311842"]),  # cue after the number
+        ("national \n id a b c 07311842", ["07311842"]),  # whitespace isn't a word: still 5 tokens
+        # ... or by what the eye doesn't see or a hyphen; a dotted cue may have spaces around its dots.
+        ("national\u200bid 07311842", ["07311842"]),  # zero-width space
+        ("national \u200bid 07311842", ["07311842"]),
+        ("identity\u00adcard 07311842", ["07311842"]),  # soft hyphen
+        ("id\u2060 card 07311842", ["07311842"]),  # word joiner
+        ("ID-card 07311842", ["07311842"]),
+        ("ID\u2011card 07311842", ["07311842"]),  # non-breaking hyphen
+        ("national - id 07311842", ["07311842"]),
+        ("C. I. N. 07311842", ["07311842"]),
+        ("c.\ni.\nn 07311842", ["07311842"]),
+        ("ب. ت. و 07311842", ["07311842"]),
+        ("C .I .N 07311842", ["07311842"]),  # spaces before the dots too
+        ("ب .ت .و 07311842", ["07311842"]),
+        # A longer cue doesn't hide a shorter one inside it: `id card` still counts from `id` (#104).
+        ("National-ID card number of holder 07311842", ["07311842"]),
+        ("National\nID card number of holder 07311842", ["07311842"]),
+        ("national\u2013id card no. of holder: 07311842", ["07311842"]),
+        ("National ID card number of holder 07311842", ["07311842"]),
         ("cin one two three four 08123456", ["08123456"]),  # context exactly 5 tokens away
         ("CIN 08123456 et 01234567", ["08123456", "01234567"]),
         # A cue then two numbers: the second is left out when its own label sits right before it (#100).
@@ -85,6 +111,9 @@ def test_cin_found(text: str, expected: list[str]) -> None:
         "cin one two three four five 08123456",  # 6 tokens away
         "national id a b c d 08123456",  # a two-word cue must fit in the window whole
         "08123456 a b c d national id",
+        "national\n\nid a b c d 08123456",  # the same, with the cue split over lines
+        "Votre NATIONAL_ID_1 est noté. Commande 45678912",  # a typed placeholder is not a cue
+        "national_id_2 45678912",
         "CIN 0812345",  # 7 digits
         "CIN 081234567",  # 9 digits
         "carte 4242 4242 4242 4242",
