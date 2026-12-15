@@ -42,9 +42,10 @@ takes the resolver's pick away from a value found before. But a CIN, found by it
 longer value that holds it whole: `carte41111111 11111111` is a card (#107).
 
 A phone next to another number, with no word between them (`TN59 … 8831 22 123 456`, `22123456-4242…`), is
-searched for once more with the values found so far blanked out (`_beside_numbers`, #107). That only adds
-phones, clear of every value found. One right against the value before it (`06 12 34 56 78(71) 234 567`) isn't
-written back by restore, as above.
+searched for once more with the values found so far blanked out (`_beside_numbers`, #107). That adds phones,
+clear of every value found. It drops one only when that phone held a CIN and the first digits of another
+phone, found in its place (`07311842-22` in `CIN 07311842-22 123 456`, #208). One right against the value
+before it (`06 12 34 56 78(71) 234 567`) isn't written back by restore, as above.
 
 A structured value's placeholder is never followed by a decimal digit, which restore would read as part of
 its number (`IP_ADDRESS_1` + `1` = `IP_ADDRESS_11`, another value): the span is widened over the digits right
@@ -62,6 +63,7 @@ import copy
 import dataclasses
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from collections.abc import Mapping as AbcMapping
 from typing import TypedDict
@@ -215,6 +217,29 @@ def _beside_numbers(doc: NormalizedDoc, found: Sequence[Span]) -> tuple[Normaliz
     ):
         return None
     return NormalizedDoc(text, _apply(doc, hidden), doc.origin), taken
+
+
+def _holding_a_cin(found: Sequence[Span]) -> list[Span]:
+    """The phones in `found` that hold a CIN and go on past it: libphonenumber may have taken the first digits
+    of the next number (`07311842-22` in `CIN 07311842-22 123 456`, #208)."""
+    cins = sorted((s.start, s.end) for s in found if s.type is EntityType.NATIONAL_ID)
+    held: list[Span] = []
+    for s in found:
+        if s.type is EntityType.PHONE:
+            i = bisect_left(cins, (s.start, 0))
+            if i < len(cins) and cins[i][1] < s.end:
+                held.append(s)
+    return held
+
+
+def _cut_in_two(phone: Span, others: Sequence[Span]) -> bool:
+    """Whether one of `others`, sorted by start, starts inside `phone` and ends after it."""
+    i = bisect_right(others, phone.start, key=lambda s: s.start)
+    while i < len(others) and others[i].start < phone.end:
+        if others[i].end > phone.end:
+            return True
+        i += 1
+    return False
 
 
 def _apply(doc: NormalizedDoc, mask: bytearray) -> str:
@@ -574,22 +599,36 @@ class Nona:
                     and not any(mask[s.start : s.end])
                     and not (cut[s.start] or cut[s.end])
                 )
-        beside = _beside_numbers(doc if blanked is None else blanked[0], found)
-        if beside is not None:
-            view, taken = beside
-            for recognizer in self._recognizers:
-                if EntityType.PHONE not in recognizer.supported_types:
-                    continue
-                try:
-                    with watch.recognizer(recognizer.name):
-                        more = recognizer.detect(view)
-                except Exception as exc:
-                    raise DetectorError(recognizer.name) from exc
-                found.extend(
-                    s for s in more if s.type is EntityType.PHONE and not any(taken[s.start : s.end])
-                )
+        numbers = doc if blanked is None else blanked[0]
+        if held := set(_holding_a_cin(found)):
+            # One gives way only to a phone that starts inside it and ends after it: what it cut in two. The
+            # phones found in its place are kept: blanked in the search below, they can't hide another one.
+            others = self._phones_beside(numbers, [s for s in found if s not in held])
+            kept = [s for s in found if s not in held or not _cut_in_two(s, others)]
+            if len(kept) < len(found):
+                covered = {i for s in kept for i in range(s.start, s.end)}
+                found = kept + [o for o in others if covered.isdisjoint(range(o.start, o.end))]
+        found.extend(self._phones_beside(numbers, found))
         self._cache.put(key, found)
         return tuple(found)
+
+    def _phones_beside(self, doc: NormalizedDoc, found: Sequence[Span]) -> list[Span]:
+        """The phones next to a number in `found` that only show once it is blanked (`_beside_numbers`)."""
+        beside = _beside_numbers(doc, found)
+        if beside is None:
+            return []
+        view, taken = beside
+        phones: list[Span] = []
+        for recognizer in self._recognizers:
+            if EntityType.PHONE not in recognizer.supported_types:
+                continue
+            try:
+                with observer().recognizer(recognizer.name):
+                    more = recognizer.detect(view)
+            except Exception as exc:
+                raise DetectorError(recognizer.name) from exc
+            phones.extend(s for s in more if s.type is EntityType.PHONE and not any(taken[s.start : s.end]))
+        return sorted(phones, key=lambda s: s.start)
 
     @classmethod
     def from_config(cls, path: str | os.PathLike[str] | None = None, *, policy: str = "default") -> Nona:
