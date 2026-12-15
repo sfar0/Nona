@@ -535,11 +535,63 @@ def test_arabic_look_ahead_spreads_listed_names_only() -> None:
         ("commande22123456", "commande22123456"),  # an order cue glued: an order number, as after a space
         ("ref22123456abc", "ref22123456abc"),
         ("iPhone15 pro", "iPhone15 pro"),
+        # #107: a CIN glued to its cue
+        ("cin12345678", "cinNATIONAL_ID_1"),
+        ("CIN-07311842 merci", "CIN-NATIONAL_ID_1 merci"),
+        ("cin22123456", "cinNATIONAL_ID_1"),  # a CIN, not a phone, as after `cin `
+        # #107: an IBAN glued to `iban`, whole: only its RIB was masked, or nothing
+        ("ibanTN59 1000 6035 1835 9847 8831", "ibanIBAN_1"),
+        ("ibanTN59 1000 6035 1835 9847 8831 2 rue X", "ibanIBAN_1 2 rue X"),
+        ("ibanNL91ABNA0417164300 ok", "ibanIBAN_1 ok"),
+        ("ibanNo1581 9332 9937 7196 8592", "ibanNoRIB_1"),  # `No`: number, though `no1581…` passes mod 97
+        ("ibanNO9386011117947", "ibanIBAN_1"),
+        ("ibanFR31 3444 2450 6267 1466 6297 677", "ibanIBAN_1"),  # some of its groups read as a card
+        # #107: a longer value that holds the CIN whole replaces it, but not a phone
+        ("carte41111111 11111111", "carte[CARD]"),
+        ("carte42342432 97178960", "carte[CARD]"),  # its second half is a phone too
+        ("CIN 07311842A, réf 01234567", "CIN NATIONAL_ID_1A, réf NATIONAL_ID_2"),  # not glued: as before
+        ("tel22123456 98100004", "telPHONE_1 PHONE_2"),  # 16 digits that pass Luhn
+        ("cin07311842 a@x.com", "cinNATIONAL_ID_1 EMAIL_1"),
     ],
 )
 def test_a_value_glued_to_a_word_is_found(text: str, masked: str) -> None:
     """#93: each recognizer ended a value at a word boundary, so a value glued to a word went upstream."""
     assert Nona().anonymize(text).text == masked
+
+
+@pytest.mark.parametrize("policies", [{}, {EntityType.IBAN: Policy.KEEP}])
+@pytest.mark.parametrize(
+    ("text", "masked"),
+    [
+        ("visa52 4242 4242 4242 4242", "visa52 [CARD]"),  # `sa52 4242…` passes mod 97
+        ("carte31 4242 4242 4242 4242", "carte31 [CARD]"),  # `te31 4242…` too
+        ("accountNo4242424242001842", "accountNo[CARD]"),
+        ("ibanNo4242424242001842", "ibanNo[CARD]"),
+        ("ibanCB96 4242 4242 4242 4242", "ibanCB96 [CARD]"),  # no country is CB
+        ("ibanFR21 4242 4242 4242 4242", "ibanFR21 [CARD]"),  # a French IBAN has 27 characters
+        ("achat60 4242 4242 4242 4242", "achat60 [CARD]"),  # ... and `AT` is a country, with that length
+    ],
+)
+def test_a_card_stays_redacted_when_the_word_before_it_reads_as_an_iban(
+    policies: dict[EntityType, Policy], text: str, masked: str
+) -> None:
+    """Security review of #210: the IBAN read from the end of the glued word held the whole card and replaced
+    it, so the card entered the mapping, and went upstream with `IBAN: keep`."""
+    result = Nona(policies={**DEFAULT_POLICIES, **policies}).anonymize(text)
+    assert result.text == masked
+    assert result.entities == ()
+
+
+def test_a_word_read_as_an_iban_never_replaces_what_was_found() -> None:
+    """`ib14242 42424242` passes mod 97, but no country is IB: with `IBAN: keep`, the phone went in clear."""
+    n = Nona(policies={**DEFAULT_POLICIES, EntityType.IBAN: Policy.KEEP})
+    assert n.anonymize("rib14242 42424242").text == "rib14242 PHONE_1"
+
+
+def test_a_rib_read_by_chance_never_replaces_the_phones_it_holds() -> None:
+    """Review of #210: 20 digits that pass mod 97, with `RIB: keep`, sent two phones in clear."""
+    n = Nona(policies={**DEFAULT_POLICIES, EntityType.RIB: Policy.KEEP})
+    assert n.anonymize("no22368877 59135172 7517-").text == "noPHONE_1 PHONE_2 7517-"
 
 
 def test_a_denylist_term_glued_to_a_typed_placeholder_is_found() -> None:

@@ -38,7 +38,8 @@ first pass found. People, places and organizations aren't searched again: a name
 is often glued to a placeholder once masked (`PHONE_1PERSON_1`, `PERSON_1PHONE_1`, `CUSTOM_1PERSON_1`), or
 to letters on its left (`telPHONE_1`): restore doesn't write those back, so the reply keeps the placeholder,
 but no value went upstream (#87). The second pass only searches what no first-pass span covers, so it never
-takes the resolver's pick away from a value found before.
+takes the resolver's pick away from a value found before. But a CIN, found by its cue alone, gives way to a
+longer value that holds it whole: `carte41111111 11111111` is a card (#107).
 
 A structured value's placeholder is never followed by a decimal digit, which restore would read as part of
 its number (`IP_ADDRESS_1` + `1` = `IP_ADDRESS_11`, another value): the span is widened over the digits right
@@ -510,10 +511,16 @@ class Nona:
         blanked = _blanked(doc)
         if blanked is not None:
             # Only where no first-pass span lies: a longer span cutting into one (an e-mail into a phone)
-            # would win the resolver and leave the rest of it in clear.
+            # would win the resolver and leave the rest of it in clear. A CIN may be held whole, not cut
+            # (module docstring): `cut[i]` says one goes on across `i`.
             view, mask = blanked
-            for start, end in [(s.start, s.end) for s in found]:
-                mask[start:end] = b"\x01" * (end - start)
+            cut = bytearray(len(text) + 1)
+            cins = {(s.start, s.end) for s in found if s.type is EntityType.NATIONAL_ID}
+            for s in found:
+                if (s.start, s.end) in cins:  # the CIN, or a phone on the same digits, which it beats
+                    cut[s.start + 1 : s.end] = b"\x01" * (len(s) - 1)
+                else:
+                    mask[s.start : s.end] = b"\x01" * len(s)
             for recognizer in self._recognizers:
                 if not recognizer.supported_types - _PROSE:
                     continue
@@ -522,7 +529,13 @@ class Nona:
                         more = recognizer.detect(view)
                 except Exception as exc:
                     raise DetectorError(recognizer.name) from exc
-                found.extend(s for s in more if s.type not in _PROSE and not any(mask[s.start : s.end]))
+                found.extend(
+                    s
+                    for s in more
+                    if s.type not in _PROSE
+                    and not any(mask[s.start : s.end])
+                    and not (cut[s.start] or cut[s.end])
+                )
         self._cache.put(key, found)
         return tuple(found)
 
