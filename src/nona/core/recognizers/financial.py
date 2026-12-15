@@ -26,6 +26,7 @@ _SEPARATORS = frozenset(" -")
 # code and length: those two letters may be the end of a word (`visa52 4242…`, `ibanNo1581…`), and mod 97
 # passes 1 in 97.
 _IBAN_WORD = re.compile(r"(?:iban|[اآأإ]يبان)(?=[a-z]{2}[0-9]{2})")
+_RIB_START = re.compile(r"[0-9]{2}[ -][0-9]{3}[ -]")  # bank, branch
 _MAX_RUN = 42  # longest IBAN (34) with a separator every 4 characters
 
 
@@ -61,8 +62,11 @@ def _scan(
     etype: EntityType,
     detector: str,
     starts: Iterable[int] | None = None,
+    *,
+    short_start: re.Pattern[str] | None = None,
 ) -> list[Span]:
-    """The longest accepted run from each of `starts`, by default every token's."""
+    """The longest accepted run from each of `starts`, by default every token's. After `x_`, a short first
+    token is joined to the next one only where `short_start` matches."""
     spans: list[Span] = []
     covered = 0
     text = doc.text
@@ -76,9 +80,11 @@ def _scan(
             and text[start - 2].isalnum()
             and ends
             and ends[0] - start < 4
+            and not (short_start and short_start.match(text, start))
         ):
             # A short first token after `x_` stands alone: in `PERSON_2 4139 4411 7715 1620` the `2` is the
-            # placeholder's. A full group starts a run (`card_4242 4242 4242 4242`).
+            # placeholder's. A full group starts a run (`card_4242 4242 4242 4242`), and so do a RIB's bank
+            # and branch (`rib_08 006 …`, #107).
             ends = ends[:1]
         for end in reversed(ends):
             if accept(text[start:end]):
@@ -142,7 +148,7 @@ class RibRecognizer:
         return frozenset({EntityType.RIB})
 
     def detect(self, doc: NormalizedDoc) -> list[Span]:
-        return _scan(doc, _DIGITS, tn_rib_valid, EntityType.RIB, self.name)
+        return _scan(doc, _DIGITS, tn_rib_valid, EntityType.RIB, self.name, short_start=_RIB_START)
 
 
 class CardRecognizer:

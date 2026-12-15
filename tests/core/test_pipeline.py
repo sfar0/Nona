@@ -552,6 +552,15 @@ def test_arabic_look_ahead_spreads_listed_names_only() -> None:
         ("CIN 07311842A, réf 01234567", "CIN NATIONAL_ID_1A, réf NATIONAL_ID_2"),  # not glued: as before
         ("tel22123456 98100004", "telPHONE_1 PHONE_2"),  # 16 digits that pass Luhn
         ("cin07311842 a@x.com", "cinNATIONAL_ID_1 EMAIL_1"),
+        # #107: a RIB whose first group is short, after `_`
+        ("rib_08 006 0123456789012 31 ok", "rib_RIB_1 ok"),
+        # #107: a digit right after an e-mail's TLD is masked with it (#150)
+        ("écris à sami.trabelsi@gmail.com2 vite", "écris à EMAIL_1 vite"),
+        ("écris à sami.trabelsi@gmail.com\u0662 vite", "écris à EMAIL_1 vite"),
+        ("sami@gmail.com89 006 0123456789012 97abc", "PERSON_1@gmail.cIBAN_1abc"),  # more digits: as before
+        ("sami.trabelsi@gmail.com.TN59 1000 6035 1835 9847 8831 ok", "EMAIL_1.IBAN_1 ok"),
+        ("ahmed.bensalah@yahoo.fr.DE89 3704 0044 0532 0130 00", "EMAIL_1.IBAN_1"),
+        ("PERSON_2 4242 4242 4242 4242 045", "PERSON_2 [CARD] 045"),  # 20 digits that pass mod 97
     ],
 )
 def test_a_value_glued_to_a_word_is_found(text: str, masked: str) -> None:
