@@ -554,6 +554,34 @@ def test_arabic_look_ahead_spreads_listed_names_only() -> None:
         ("tel 96 77 61 97 55135665 12kg", "tel PHONE_1 PHONE_2 12kg"),
         # ... and a phone it hid is searched for again
         ("abc63098629 22600026 18 06 12 34 56 78", "abc[CARD] PHONE_1"),
+        # #219: a card or a RIB glued to an order word: what a space gives
+        ("ref4242424242424242", "ref[CARD]"),
+        ("Commande4242 4242 4242 4242.", "Commande[CARD]."),
+        ("facture4242-4242-4242-4242 12/27", "facture[CARD] 12/27"),
+        ("réf4242424242424242abc", "réf[CARD]abc"),
+        ("ref4242424242424242PERSON_1", "ref[CARD]PERSON_1"),
+        ("refno4242424242424242", "refno[CARD]"),
+        ("طلبية4242424242424242", "طلبية[CARD]"),
+        ("ref26848043 84543058", "ref[CARD]"),
+        ("ref43242211 57438030abc", "ref[CARD]abc"),
+        ("ref4242424242424242 22 123 456", "ref[CARD] PHONE_1"),
+        ("ref10006035183598478831", "refRIB_1"),
+        ("ref10 006 0351835984788 31 merci", "refRIB_1 merci"),
+        ("commande22123456 98100005", "commande22123456 PHONE_1"),  # fails Luhn: an order number, a phone
+        ("ref4242424242424243", "ref4242424242424243"),
+        # ... a run read by chance from the order number never sends the end of the card after it
+        ("ref2022 4242 4242 4242 4242", "ref[CARD]"),
+        ("commande22123451 4111 1111 1111 1111", "commande[CARD]"),
+        ("ref2023 4242 4242 4242 4242", "ref2023 [CARD]"),
+        # ... nor with letters glued to that card, which only the second pass finds
+        ("ref2022 4242 4242 4242 4242kg", "ref[CARD]kg"),
+        ("commande37307607 5244 0404 8761 9323abc", "commande[CARD]abc"),
+        ("ref 36939331-23-498-055PERSON_1", "ref [CARD]PERSON_1"),  # 13 of its 16 digits pass Luhn too
+        # ... and a RIB over a card is redacted with it: a card must never be restorable
+        ("carte 6724 5780 5673 4889 6396kg", "carte [CARD]kg"),
+        ("carte 12 553 5495387297950 08PERSON_1", "carte [CARD]PERSON_1"),
+        ("facture20251201000127", "facture[CARD]"),  # passes Luhn: over-masks, as after a space
+        ("3ref4242424242424242", "3ref4242424242424242"),  # letters and digits mixed: a key
         # #208: a CIN joined to another number by a dash: what a space gives
         ("CIN 07311842-22123456", "CIN NATIONAL_ID_1-NATIONAL_ID_2"),
         ("22123456-07311842 CIN", "NATIONAL_ID_1-NATIONAL_ID_2 CIN"),
@@ -709,6 +737,14 @@ def test_a_rib_read_by_chance_never_replaces_the_phones_it_holds() -> None:
     """Review of #210: 20 digits that pass mod 97, with `RIB: keep`, sent two phones in clear."""
     n = Nona(policies={**DEFAULT_POLICIES, EntityType.RIB: Policy.KEEP})
     assert n.anonymize("no22368877 59135172 7517-").text == "noPHONE_1 PHONE_2 7517-"
+
+
+def test_a_rib_read_by_chance_over_a_card_never_frees_it() -> None:
+    """Review of #220: the RIB (1 in 97) put the card in the mapping, or in clear with `RIB: keep`."""
+    text = "carte 6724 5780 5673 4889 6396kg"
+    assert Nona().anonymize(text).entities == ()
+    kept = Nona(policies={**DEFAULT_POLICIES, EntityType.RIB: Policy.KEEP}).anonymize(text)
+    assert kept.text == "carte [CARD]kg"
 
 
 def test_a_denylist_term_glued_to_a_typed_placeholder_is_found() -> None:

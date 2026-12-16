@@ -41,7 +41,8 @@ but no value went upstream (#87). The second pass only searches what no first-pa
 takes the resolver's pick away from a value found before. But a CIN, found by its cue alone, gives way to a
 longer value that holds it whole: `carte41111111 11111111` is a card (#107). And a card is added over the
 phones it holds whole when they leave some of its digits in clear (#217): in `ref 43242211 57438030abc`, the
-first half is an order number after `ref`, and was sent.
+first half is an order number after `ref`, and was sent. So is a card or a RIB over a shorter run that passed
+a checksum by chance on the first pass (#219); the resolver joins them.
 
 A phone next to another number, with no word between them (`TN59 … 8831 22 123 456`, `22123456-4242…`), is
 searched for once more with the values found so far blanked out (`_beside_numbers`, #107). That adds phones,
@@ -109,6 +110,8 @@ STRONG_CUE_SCORE = 0.95  # what the gazetteer gives a run after a strong cue (`M
 # Between two names of one list of people: `Sami w Ahmed`, `Sami et Ahmed`, `سامي و أحمد`.
 _AND = re.compile(r"[ \t]+(?:w|wa|et|and|و)[ \t]+")
 _RETYPED = frozenset({EntityType.LOCATION, EntityType.ORGANIZATION})
+# A number whose checksum says what it is, found again on the second pass (`_partly_in_clear`).
+_ACCOUNTS = frozenset({EntityType.CARD, EntityType.RIB})
 # Read in context, never searched again on the blanked view (#85, #87). A CUSTOM recognizer is: an ID regex
 # is structured.
 _PROSE = frozenset({EntityType.PERSON, EntityType.LOCATION, EntityType.ORGANIZATION})
@@ -234,24 +237,36 @@ def _holding_a_cin(found: Sequence[Span]) -> list[Span]:
     return held
 
 
-def _partly_in_clear(text: str, cards: Sequence[Span], found: Sequence[Span]) -> list[Span]:
-    """The `cards` that `found` would send in part (#217): those that only phones and CINs overlap, each held
-    whole, and that have a digit under none of them. A phone after an order cue covers nothing: it is written
-    as it is (`CUE_SCORE`). Linear in the text's length and the spans'."""
-    covered, other, inside = bytearray(len(text)), bytearray(len(text)), bytearray(len(text) + 1)
+def _partly_in_clear(text: str, accounts: Sequence[Span], found: Sequence[Span]) -> list[Span]:
+    """The `accounts` (cards and RIBs) that `found` would send in part: those with a digit under none of its
+    spans, when all that overlaps them is
+    - another card or RIB, a shorter run whose checksum passed by chance (`2022 4242 4242 4242` in
+      `ref2022 4242 4242 4242 4242kg`, #219): the resolver joins the two;
+    - a phone or a CIN, held whole (#217). A RIB needs a card or a RIB there too: one read by chance must not
+      replace the phones it holds (#210).
+    A RIB over a card comes out of here as a card: either may be the one read by chance, and a card redacted
+    so far must not reach the mapping. A phone after an order cue covers nothing: it is written as it is
+    (`CUE_SCORE`). Linear in the text's length and the spans'."""
+    covered, other, inside, card, rib = (bytearray(len(text) + 1) for _ in range(5))
     for s in found:
         if s.score > CUE_SCORE:
             covered[s.start : s.end] = b"\x01" * len(s)
         if s.type in (EntityType.PHONE, EntityType.NATIONAL_ID):
             inside[s.start + 1 : s.end] = b"\x01" * (len(s) - 1)
         else:
-            other[s.start : s.end] = b"\x01" * len(s)
-    return [
-        c
-        for c in cards
-        if not (inside[c.start] or inside[c.end] or any(other[c.start : c.end]))
-        and any(text[i].isdecimal() and not covered[i] for i in range(c.start, c.end))
-    ]
+            marks = {EntityType.CARD: card, EntityType.RIB: rib}.get(s.type, other)
+            marks[s.start : s.end] = b"\x01" * len(s)
+    out: list[Span] = []
+    for a in accounts:
+        if inside[a.start] or inside[a.end] or any(other[a.start : a.end]):
+            continue
+        if not any(text[i].isdecimal() and not covered[i] for i in range(a.start, a.end)):
+            continue
+        if a.type is EntityType.CARD or any(card[a.start : a.end]):
+            out.append(dataclasses.replace(a, type=EntityType.CARD))
+        elif any(rib[a.start : a.end]):
+            out.append(a)
+    return out
 
 
 def _cut_in_two(phone: Span, others: Sequence[Span]) -> bool:
@@ -594,7 +609,7 @@ class Nona:
             except Exception as exc:
                 raise DetectorError(recognizer.name) from exc
         blanked = _blanked(doc)
-        cards: list[Span] = []
+        accounts: list[Span] = []
         if blanked is not None:
             # Only where no first-pass span lies: a longer span cutting into one (an e-mail into a phone)
             # would win the resolver and leave the rest of it in clear. A CIN may be held whole, not cut
@@ -622,7 +637,7 @@ class Nona:
                     and not any(mask[s.start : s.end])
                     and not (cut[s.start] or cut[s.end])
                 )
-                cards.extend(s for s in more if s.type is EntityType.CARD)
+                accounts.extend(s for s in more if s.type in _ACCOUNTS)
         numbers = doc if blanked is None else blanked[0]
         if held := set(_holding_a_cin(found)):
             # One gives way only to a phone that starts inside it and ends after it: what it cut in two. The
@@ -634,7 +649,7 @@ class Nona:
                 found = kept + [o for o in others if covered.isdisjoint(range(o.start, o.end))]
         found.extend(self._phones_beside(numbers, found))
         # Once every phone is known: a card read by chance may start inside one that only that search finds.
-        if split := _partly_in_clear(text, cards, found):
+        if split := _partly_in_clear(text, accounts, found):
             found.extend(split)
             found.extend(self._phones_beside(numbers, found))
         self._cache.put(key, found)

@@ -68,6 +68,15 @@ workflow checks before it builds anything.
   PHONE_1abc`), or when the second half was no phone (`43242211 10000000abc`). The whole card is redacted now
   ([#217](https://github.com/yosrkharrat/Nona/issues/217)). When both halves read as phones and nothing is in
   clear, they are still masked as two phones. Dev counts are unchanged.
+- A card or a Tunisian RIB glued to an order word (`ref4242424242424242`, `commande4242 4242 4242 4242`,
+  `facture10006035…`) was sent in clear, whole. It is masked now, as after a space; an order number glued to
+  its word (`commande22123456`) is still left as it is
+  ([#219](https://github.com/yosrkharrat/Nona/issues/219)). As after a space, digits that pass the card check
+  by chance (1 in 10) are read as a card: an order number and the number next to it, or a long invoice number
+  (`facture20251201000127`). With something glued to its end, a card or a RIB was also sent in part when a
+  shorter run of its digits passed a checksum by chance (`ref 36939331-23-498-055PERSON_1` gave `ref
+  [CARD]-055PERSON_1`); both runs are masked as one now. A RIB masked this way over a card is redacted like
+  the card, so it can't be restored. Dev counts are unchanged.
 
 ## [0.1.2] - 2026-12-14
 
