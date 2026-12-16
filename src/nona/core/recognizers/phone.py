@@ -78,13 +78,23 @@ _DATE = rf"(?:{_YEAR}[ .]?{_MONTH}[ .]?{_DAY}|{_DAY}[ .]?{_MONTH}[ .]?{_YEAR})"
 DATE_RANGE = re.compile(rf"(?<![0-9])(?P<left>{_DATE})[-\u2010\u2212]+(?={_DATE}(?![0-9]))")
 
 
+DEFAULT_REGIONS = ("TN", "FR")
+
+
 class PhoneRecognizer:
     def __init__(
-        self, regions: Sequence[str] = ("TN", "FR"), *, include_service_numbers: bool = False
+        self, regions: Sequence[str] = DEFAULT_REGIONS, *, include_service_numbers: bool = False
     ) -> None:
+        regions = tuple(regions)  # first: a generator is read once
         if not regions:
             raise ValueError("at least one region is needed")
-        self._regions = tuple(regions)
+        try:  # a region libphonenumber doesn't know matches nothing, without an error
+            unknown = any(r not in phonenumbers.SUPPORTED_REGIONS for r in regions)
+        except TypeError:  # not even a string
+            unknown = True
+        if unknown:
+            raise ValueError("unknown phone region: a region is two capital letters, such as TN or GB")
+        self._regions = regions
         self._skip: frozenset[int] = frozenset() if include_service_numbers else SERVICE_TYPES
 
     @property
