@@ -542,6 +542,18 @@ def test_arabic_look_ahead_spreads_listed_names_only() -> None:
         ("98100004-22123457PERSON_1", "PHONE_1-PHONE_2PERSON_1"),
         ("carte 42342432-97178960", "carte [CARD]"),  # 16 digits that pass Luhn stay a card
         ("commande 98100004-22123457", "commande 98100004-PHONE_1"),  # as `commande 98100004 - 22123457`
+        # #217: a card with letters or a placeholder glued to its end, whose first half reads as a phone
+        ("ref 43242211 57438030abc", "ref [CARD]abc"),  # that phone, after an order cue, is written as it is
+        ("ref 43242211-57438030PERSON_1", "ref [CARD]PERSON_1"),
+        ("43242211 10000000abc", "[CARD]abc"),  # ... or the second half isn't a phone
+        ("tel 98100004 et 43242211 10000000abc", "tel PHONE_1 et [CARD]abc"),
+        ("43242211 57438030abc", "PHONE_1 PHONE_2abc"),  # nothing of it in clear: the phones stay
+        ("ref 43242211 57438031abc", "ref 43242211 PHONE_1abc"),  # not a card: fails Luhn
+        # ... nor one read by chance across phones, the first of which only the last search finds
+        ("41 931 484 0749786720 12kg", "PHONE_1 PHONE_2 12kg"),
+        ("tel 96 77 61 97 55135665 12kg", "tel PHONE_1 PHONE_2 12kg"),
+        # ... and a phone it hid is searched for again
+        ("abc63098629 22600026 18 06 12 34 56 78", "abc[CARD] PHONE_1"),
         # #208: a CIN joined to another number by a dash: what a space gives
         ("CIN 07311842-22123456", "CIN NATIONAL_ID_1-NATIONAL_ID_2"),
         ("22123456-07311842 CIN", "NATIONAL_ID_1-NATIONAL_ID_2 CIN"),
